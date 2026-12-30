@@ -35,7 +35,7 @@ type = "file"                         # file, journal (systemd) or docker
 path = "/var/log/myapp.log"
 
 [agent]
-preset = "claude"                     # claude, codex or custom; its key comes from the environment
+preset = "claude"                     # claude, codex, opencode or custom; a key comes from the environment
 
 [ship]
 mode = "pr"                           # "auto" merges, deploys, watches and undoes by itself: read docs/auto-mode.md first
@@ -205,7 +205,7 @@ def cmd_demo(args) -> int:
     preset = "scripted" if args.scripted else args.agent
     env = config.PRESETS[preset].env if preset in config.PRESETS else []
     if env and not any(os.environ.get(k) for k in env):
-        print(f"Set {' or '.join(env)} first, or run the demo without a model: nightwatchman demo --scripted")
+        print(f"Set {' or '.join(env)} first, or use a free model without a key: nightwatchman demo --agent opencode")
         return 1
     return demo.run(folder.resolve(), preset)
 
