@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nightwatchman"
+version = "0.1.0"
+description = "Turns errors in your logs into tested pull requests. A coding agent writes the fix, and code it cannot touch decides whether it counts."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Parshv Patel" }]
+requires-python = ">=3.11"
+dependencies = []          # the standard library, git and Docker
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-xdist>=3", "ruff>=0.8"]
+
+[project.scripts]
+nightwatchman = "nightwatchman.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nightwatchman"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+markers = ["docker: needs a running Docker (deselect with -m 'not docker')"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "BLE"]
+ignore = ["E501"]          # long messages and prompts read better unwrapped

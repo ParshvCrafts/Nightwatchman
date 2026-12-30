@@ -1,0 +1,37 @@
+import pytest
+
+from nightwatchman import cli, config
+
+OK = {"repo": {"url": "x", "editable": ["src/"]}, "tests": {"image": "i"}, "sources": [{"path": "/a.log"}]}
+
+
+def test_defaults_are_the_careful_ones(tmp_path):
+    c = config.parse(OK, tmp_path)
+    assert (c.ship.mode, c.review.when, c.agent.hosts) == ("pr", "always", ["api.anthropic.com"])
+    assert c.sources[0].name == "a"
+
+
+@pytest.mark.parametrize("change, says", [
+    ({"repo": {"url": "x"}}, "editable"), ({"repo": {"url": "x", "editabel": ["a/"]}}, "editabel"),
+    ({"repo": {"url": "x", "editable": ["../"]}}, "repository root"), ({"repo": {"url": "x", "editable": "src/"}}, "list"),
+    ({"tests": {}}, "tests.image"), ({"tests": {"image": "i", "runner": "custom"}}, "custom"), ({"sources": []}, "sources"),
+    ({"sources": [{"path": "a", "errors": ["("]}]}, "regular expression"), ({"sources": [{"type": "docker", "path": "a"}]}, "container"),
+    ({"sources": [{"path": "a.log"}, {"path": "b/a.log"}]}, "two sources"), ({"agent": {"preset": "custom"}}, "agent.command"),
+    ({"agent": {"hosts": ["https://x.com"]}}, "host name"), ({"ship": {"mode": "yolo"}}, "ship.mode"),
+    ({"ship": {"mode": "auto"}, "review": {"when": "never"}}, "needs a review"), ({"limits": {"attempts": 0}}, "more than 0"),
+    ({"limits": {"attempts": True}}, "int"), ({"shipping": {}}, "unknown section")])
+def test_a_mistake_is_named(tmp_path, change, says):
+    with pytest.raises(config.ConfigError, match=says):
+        config.parse({**OK, **change}, tmp_path)
+
+
+def test_the_template_is_valid_once_filled_in(tmp_path, capsys):
+    path = tmp_path / "nightwatchman.toml"
+    assert cli.main(["--config", str(path), "init"]) == 0
+    assert cli.main(["--config", str(path), "init"]) == 1
+    assert cli.main(["--config", str(path), "status"]) == 1 and "repo.url" in capsys.readouterr().err
+    path.write_text(path.read_text(encoding="utf-8").replace('url = ""', 'url = "x"').replace('image = ""', 'image = "i"'), encoding="utf-8")
+    assert cli.main(["--config", str(path), "status"]) == 0
+    assert cli.main(["--config", str(path), "health"]) == 1       # it has never run
+    assert cli.main(["--config", str(path), "report", "ERROR from a person"]) == 0
+    assert cli.main(["--config", str(path), "show", "1"]) == 0 and "from a person" in capsys.readouterr().out

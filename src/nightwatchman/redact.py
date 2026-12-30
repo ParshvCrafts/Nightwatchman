@@ -1,0 +1,31 @@
+"""Mask secrets before a log line reaches a model. Pattern matching: it catches common shapes, not every secret."""
+from __future__ import annotations
+
+import re
+
+# Order matters: whole blocks and headers first, then key shapes, then name=value.
+KEY_SHAPES = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[\w-]{10,}"
+    r"|AIza[\w-]{35}|AKIA[0-9A-Z]{16}|\d{8,10}:AA[\w-]{33}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{4,})")
+PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
+PATTERNS = [
+    PRIVATE_KEY,
+    re.compile(r"(?im)^(.*?\b(?:proxy-)?(?:authorization|set-cookie|cookie)\s*:\s*).+$"),
+    KEY_SHAPES,
+    re.compile(r"(?i)\b((?:bearer|basic)\s+)[\w.~+/-]{8,}=*"),
+    re.compile(r"(?i)([\w.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
+               r"[\w.-]*[\"']?\s*[=:]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)"),
+    re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s/:@]*:)[^\s/@]+(?=@)"),
+]
+
+
+def redact(text: str) -> str:
+    out = text or ""
+    for rx in PATTERNS:
+        out = rx.sub(lambda m: (m.group(1) if m.re.groups and m.group(1) else "") + "[REDACTED]", out)
+    return out
+
+
+def has_key(text: str) -> bool:
+    """A real key shape (not merely a line that says `token=`), for scanning a diff."""
+    return bool(KEY_SHAPES.search(text) or PRIVATE_KEY.search(text))

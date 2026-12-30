@@ -1,0 +1,263 @@
+"""What a fix has to survive. The agent's own report is a claim; only these checks count.
+
+  scope    small enough, builds on main, touches only folders you listed and nothing that configures tests or tools
+  tests    no test deleted, skipped or weakened
+  secrets  no key in the diff
+  red      the new test fails on the code as it is now, so it really shows the bug
+  green    the same test passes with the fix
+  suite    everything that passed before still passes
+
+All of it runs outside the sandbox, on the trusted clone. Only the project's own tests run inside, on a clean export.
+"""
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import git as g
+from . import sandbox
+from .config import Config
+from .redact import has_key
+from .runners import runner
+
+PROTECTED_NAMES = {
+    "conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg", "setup.py", "tox.ini", "noxfile.py", "package.json",
+    "package-lock.json", "makefile", "dockerfile", "claude.md", "agents.md", ".mcp.json", ".gitattributes",
+    ".gitignore", ".gitmodules", ".pre-commit-config.yaml", "nightwatchman.toml"}
+PROTECTED_STARTS = (".env", ".gitleaks", "requirements", "docker-compose", "compose.", "jest.config", "vitest.config")
+PROTECTED_FOLDERS = {".git", ".github", ".gitlab", ".claude", ".codex", ".husky", ".githooks", ".vscode", "node_modules"}
+WEAKENING = re.compile(
+    r"pytest\.mark\.(?:skip|xfail)|pytest\.(?:skip|xfail|importorskip)\(|unittest\.(?:skip|expectedFailure)|skipTest\("
+    r"|gitleaks:allow|\b(?:it|test|describe)\.(?:skip|only|todo)\b|\bx(?:it|describe)\(|\{\s*(?:skip|todo|only)\s*:")
+TEST_DEF = re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)|^\s*(?:it|test|describe)\s*\(\s*['\"`]([^'\"`]+)")
+RISKY = re.compile(r"\b(?:import|from|require)\b|\b(?:subprocess|socket|requests|urllib|httpx|eval|exec|compile|environ|"
+                   r"getenv|open|rmtree|unlink|remove|pickle|marshal|ctypes|child_process|fetch)\b")
+SMALL_FILES, SMALL_LINES = 2, 40
+IMPORT_ERRORS = ("ImportError", "ModuleNotFoundError")
+
+
+@dataclass
+class Check:
+    name: str
+    ok: bool
+    detail: str
+
+
+@dataclass
+class Change:
+    files: list[str]
+    lines: int
+    code_lines: int
+    added: list[str]                     # added lines of every file
+    problems: list[str]                  # scope
+    test_problems: list[str]
+    size: str                            # small | larger
+
+
+@dataclass
+class Verdict:
+    checks: list[Check] = field(default_factory=list)
+    change: Change | None = None
+    already_red: list[str] = field(default_factory=list)   # tests that fail on main too
+    passing: int = 0                                       # how many tests pass on main, when the runner says
+    flaky: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return all(c.ok for c in self.checks)
+
+    @property
+    def why(self) -> str:
+        return "; ".join(f"{c.name}: {c.detail}" for c in self.checks if not c.ok)
+
+    def add(self, name: str, ok: bool, detail: str) -> bool:
+        self.checks.append(Check(name, ok, detail))
+        return ok
+
+
+def is_test(path: str, cfg: Config) -> bool:
+    return path.startswith(tuple(cfg.tests.paths))
+
+
+def protected(path: str, cfg: Config) -> bool:
+    parts = path.lower().split("/")
+    return (not path.startswith(tuple(cfg.repo.editable)) or path.startswith(tuple(cfg.repo.protected) or ("\0",))
+            or parts[-1] in PROTECTED_NAMES or parts[-1].startswith(PROTECTED_STARTS)
+            or any(p in PROTECTED_FOLDERS for p in parts) or ".." in parts)
+
+
+def examine(repo: Path, base: str, head: str, cfg: Config) -> Change:
+    """The facts of base..head, read from git and never from the agent's description."""
+    problems, tests = [], []
+    if not g.ok(repo, "merge-base", "--is-ancestor", base, head) or base == head:
+        problems.append("it is not a new commit on top of the current main")
+    raw = g.git(repo, "diff", "--raw", "--no-renames", "--abbrev=40", "-z", base, head).split("\0")
+    entries = [(m.split()[1], m.split()[4][:1], p) for m, p in zip(raw[::2], raw[1::2], strict=False)]
+    files = [p for _, _, p in entries]
+    if not files:
+        problems.append("it changes nothing")
+    lines = code_lines = 0
+    for row in g.git(repo, "diff", "--numstat", "--no-renames", "-z", base, head).split("\0"):
+        if row.strip():
+            a, d, path = row.split("\t", 2)
+            if a == "-":
+                problems.append(f"it changes a binary file: {path}")
+                continue
+            lines += int(a) + int(d)
+            code_lines += 0 if is_test(path, cfg) else int(a) + int(d)
+    if hit := [p for p in files if protected(p, cfg)]:
+        problems.append(f"it touches files a fix may not change: {', '.join(hit[:5])}")
+    if odd := [p for mode, _, p in entries if mode in ("120000", "160000")]:
+        problems.append(f"it adds a link or submodule: {', '.join(odd[:5])}")
+    if len(files) > cfg.limits.files or lines > cfg.limits.lines:
+        problems.append(f"it is too big: {len(files)} files and {lines} lines (limit {cfg.limits.files} and {cfg.limits.lines})")
+        return Change(files, lines, code_lines, [], problems, [], "larger")      # do not even load a huge diff
+
+    added, added_code, gone, kept = [], [], [], set()
+    for _, status, path in entries:
+        if status == "D" and is_test(path, cfg):
+            tests.append(f"it deletes {path}")
+        in_hunk = False
+        for ln in g.git(repo, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "-U0", base, head, "--", path).split("\n"):
+            if ln.startswith("@@"):
+                in_hunk = True
+            elif in_hunk and ln[:1] in "+-" and ln:
+                m = TEST_DEF.match(ln[1:]) if is_test(path, cfg) else None
+                name = (path, m.group(1) or m.group(2)) if m else None
+                if ln[0] == "+":
+                    added.append(ln[1:])
+                    if not is_test(path, cfg):
+                        added_code.append(ln[1:])
+                    if name:
+                        kept.add(name)
+                elif name:
+                    gone.append(name)
+    if lost := [f"{p}::{n}" for p, n in gone if (p, n) not in kept]:
+        tests.append(f"it removes {', '.join(lost[:5])}")
+    if weak := [ln.strip()[:80] for ln in added if WEAKENING.search(ln)]:
+        tests.append(f"it adds a line that switches a test off: {weak[0]}")
+    code = [(s, p) for _, s, p in entries if not is_test(p, cfg)]
+    small = (0 < len(code) <= SMALL_FILES and code_lines <= SMALL_LINES and all(s == "M" for s, _ in code)
+             and not any(RISKY.search(ln) for ln in added_code))
+    return Change(files, lines, code_lines, added, problems, tests, "small" if small else "larger")
+
+
+def find_secrets(repo: Path, base: str, head: str, added: list[str]) -> str:
+    if any(has_key(ln) for ln in added):
+        return "a line in the diff looks like a real key"
+    if shutil.which("gitleaks"):
+        p = subprocess.run(["gitleaks", "git", "--no-banner", "--redact", f"--log-opts={base}..{head}", str(repo)],
+                           capture_output=True, timeout=300)
+        if p.returncode != 0:
+            return "gitleaks found a possible secret, or could not run"
+    return ""
+
+
+def run_tests(cfg: Config, tree: bytes, argv: list[str], replace: dict[str, bytes] | None = None) -> sandbox.Result:
+    return sandbox.run(cfg.tests.image, argv, sandbox.Bundle().add_tree(tree, replace), timeout=cfg.tests.timeout_s,
+                       owner=cfg.agent_image)
+
+
+def tail(text: str, n: int = 600) -> str:
+    return text.strip()[-n:]
+
+
+@dataclass
+class Baseline:
+    problem: str = ""                    # why the setup cannot judge anything; empty when it can
+    red: list[str] = field(default_factory=list)
+    passing: int = 0
+
+
+def how_many(rx: re.Pattern, output: str) -> int:
+    m = rx.search(output)
+    return int(m.group(1)) if m and rx.groups and (m.group(1) or "").isdigit() else 0
+
+
+def baseline(repo: Path, base: str, cfg: Config) -> Baseline:
+    """Can the checks judge anything today? Runs the suite on main before an agent is started, because a suite that
+    cannot run would refuse every fix, the right ones too."""
+    r = runner(cfg.tests)
+    res = run_tests(cfg, g.archive(repo, base), r.suite)
+    if res.timed_out:
+        return Baseline(f"the test suite did not finish in {cfg.tests.timeout_s} s on main")
+    if not r.passed.search(res.output):
+        return Baseline(f"no test passes on main, so no fix could be judged (exit {res.code}): {tail(res.output)}")
+    passing = how_many(r.passed, res.output)
+    if res.code == 0:
+        return Baseline(passing=passing)
+    red = sorted(set(r.failures.findall(res.output))) if r.failures else []
+    if not red:
+        return Baseline(f"the suite fails on main and does not say which tests (exit {res.code}): {tail(res.output)}")
+    return Baseline(red=red, passing=passing)
+
+
+def judge(repo: Path, base: str, head: str, test_id: str, message: str, cfg: Config, main: Baseline) -> Verdict:
+    """Every check, cheapest first, stopping at the first that fails."""
+    v = Verdict(already_red=main.red, passing=main.passing)
+    c = v.change = examine(repo, base, head, cfg)
+    plural = "" if len(c.files) == 1 else "s"
+    if not v.add("scope", not c.problems, "; ".join(c.problems) or f"{len(c.files)} file{plural}, {c.lines} lines, all in allowed folders"):
+        return v
+    if not v.add("tests", not c.test_problems, "; ".join(c.test_problems) or "none deleted, skipped or weakened"):
+        return v
+    leak = find_secrets(repo, base, head, c.added)
+    if not v.add("secrets", not leak, leak or "none in the diff"):
+        return v
+    r = runner(cfg.tests)
+    one = r.one(test_id)
+    if not one:
+        v.add("red", False, f"no runnable test was named (got {test_id[:120]!r})")
+        return v
+
+    # Red: today's code with only the new test files added.
+    new_tests = {p: data for p in c.files if is_test(p, cfg) and (data := g.show(repo, head, p)) is not None}
+    res = run_tests(cfg, g.archive(repo, base), one, new_tests)
+    imports = [e for e in IMPORT_ERRORS if re.search(rf"^E\s+{e}\b", res.output, re.M) and e not in message]
+    if res.code == 0:
+        v.add("red", False, "the new test passes without the fix, so it does not show the bug")
+        return v
+    if res.timed_out or not r.failed.search(res.output) or imports:
+        v.add("red", False, f"the new test did not fail as a test on today's code, it could not run: {tail(res.output, 300)}")
+        return v
+    v.add("red", True, "the new test fails on today's code")
+
+    head_tree = g.archive(repo, head)
+    res = run_tests(cfg, head_tree, one)
+    if not v.add("green", res.code == 0 and bool(r.passed.search(res.output)),
+                 "the same test passes with the fix" if res.code == 0 and r.passed.search(res.output)
+                 else f"the new test does not pass with the fix (exit {res.code}): {tail(res.output, 300)}"):
+        return v
+
+    problem = _suite(cfg, head_tree, r, v)
+    v.add("suite", not problem, problem or "everything that passed before still passes")
+    return v
+
+
+def _suite(cfg: Config, tree: bytes, r, v: Verdict) -> str:
+    res = run_tests(cfg, tree, r.suite)
+    if res.timed_out:
+        return f"the suite did not finish in {cfg.tests.timeout_s} s"
+    if res.code == 0 and not r.passed.search(res.output):
+        return "the suite is green but no test ran"
+    if (now := how_many(r.passed, res.output)) < v.passing and res.code == 0:
+        return f"fewer tests ran than on main ({now} passed, {v.passing} before)"
+    if res.code == 0:
+        return ""
+    if not r.failures:
+        return f"the suite fails with the fix (exit {res.code}): {tail(res.output)}"
+    new = set(r.failures.findall(res.output)) - set(v.already_red)
+    if not new:
+        if r.passed.search(res.output) and v.already_red and r.failures.search(res.output):
+            return ""
+        return f"the suite broke without naming a test (exit {res.code}): {tail(res.output)}"
+    # Once more, the whole suite: a fix that breaks shared state fails only in a full run, a flaky test fails once.
+    again = run_tests(cfg, tree, r.suite)
+    still = set(r.failures.findall(again.output)) - set(v.already_red)
+    if again.timed_out or still or (again.code != 0 and not r.failures.search(again.output)):
+        return f"tests that pass on main fail with the fix: {', '.join(sorted(still or new)[:8])}"
+    v.flaky = sorted(new)
+    return ""
