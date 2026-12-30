@@ -146,3 +146,13 @@ def test_ordinary_lines_are_not_masked():
 def test_a_coloured_error_is_found_and_its_codes_never_reach_your_terminal(store, log):
     messages, _ = feed(store, log, "", "\x1b[31mERROR\x1b[0m disk \x1b]0;title\x07full\r\n")
     assert messages == ["ERROR disk full"]
+
+
+def test_a_private_key_stays_masked_when_the_error_comes_later(store, log):
+    key = ["MIIEowIBAAKCAQEA0firstsecretline", "SECRETsecondline" * 4, "lastsecretline=="]
+    whole = "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(key) + "\n-----END RSA PRIVATE KEY-----\n"
+    cut = whole.index("SECRET")
+    for parts in ([whole], [whole[:cut], whole[cut:]]):
+        feed(store, log, "", *parts, "ERROR could not load key\n")
+        evidence = store.all()[-1]["evidence"]
+        assert "ERROR could not load key" in evidence and not any(k in evidence for k in key)

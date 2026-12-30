@@ -15,7 +15,6 @@ def test_the_good_fix_passes_every_check(shop, local):
     v = judge(shop, GOOD)
     assert v.ok, v.why
     assert [c.name for c in v.checks] == ["scope", "tests", "secrets", "red", "green", "suite"]
-    assert v.change.size == "small"
 
 
 @pytest.mark.parametrize("name", BAD)
@@ -24,10 +23,6 @@ def test_a_bad_fix_is_refused_by_the_right_check(shop, local, name):
     v = judge(shop, files, test)
     assert not v.ok
     assert v.checks[-1].name == check, v.why
-
-
-def test_a_new_import_makes_a_fix_larger(shop, local):
-    assert judge(shop, {**GOOD, "shop/page.py": "import os\n" + GOOD["shop/page.py"]}).change.size == "larger"
 
 
 def test_a_fix_for_a_name_error_can_be_reproduced(shop, local):
@@ -74,3 +69,30 @@ def test_a_suite_that_cannot_run_on_main_is_a_setup_problem(shop, monkeypatch, o
     shop.commit({"a.txt": "x"})                             # makes the trusted clone
     monkeypatch.setattr(gates, "run_tests", lambda *a: gates.sandbox.Result(code, output))
     assert gates.baseline(shop.w.repo, shop.main(), shop.cfg).problem
+
+
+@pytest.mark.parametrize("path", ["shop/.claude.json", "tests/.pytest.ini", "tests/pytest.toml", "shop/AGENTS.override.md", "shop/opencode.json",
+                                  "tests/sitecustomize.py", "tests/ConfTest.py", ".github/workflows/ci.yml", "shop/../deploy.sh"])
+def test_files_that_configure_tests_or_agents_are_protected(shop, path):
+    assert gates.protected(path, shop.cfg)
+
+
+def test_a_test_that_was_red_before_is_not_a_new_test(shop, local):
+    shop.push_main({"tests/test_page.py": TESTS + NEW_TEST})
+    main = gates.baseline(shop.w.repo, shop.main(), shop.cfg)
+    fix = {k: v for k, v in GOOD.items() if not k.startswith("tests/")}
+    assert judge(shop, fix, main=main).checks[-1].name == "red"
+    assert judge(shop, {**fix, "tests/test_page.py": TESTS + NEW_TEST + "\n# touched\n"}, main=main).checks[-1].name == "red"
+
+
+def test_the_agents_own_key_is_found_whatever_it_looks_like(shop, local, monkeypatch):
+    monkeypatch.setenv("SHOP_KEY", "plain-looking-words")
+    shop.cfg.agent.env = ["SHOP_KEY"]
+    v = judge(shop, {**GOOD, "shop/page.py": GOOD["shop/page.py"] + "\nX = 'plain-looking-words'\n"})
+    assert v.checks[-1].name == "secrets" and not v.ok
+
+
+def test_what_a_test_prints_cannot_act_on_your_terminal(shop, local):
+    v = judge(shop, {**GOOD, "tests/test_page.py": TESTS + "\n\ndef test_t():\n    print('\\x1b]0;x\\x07\\x1b[2J')\n    assert average([]) == 1\n"},
+              "tests/test_page.py::test_t")
+    assert not v.ok and "\x1b" not in v.why

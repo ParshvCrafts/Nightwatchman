@@ -27,6 +27,10 @@ class AgentDown(Exception):
     """The agent itself did not run (no key, no quota, no network). Not the incident's fault: no attempt is spent."""
 
 
+class AgentCrashed(AgentDown):
+    """It stopped with an error of its own. An outage, most likely; but if one incident does this again and again, it is not."""
+
+
 class BadAnswer(Exception):
     """The agent ran, but what it returned cannot be used."""
 
@@ -119,7 +123,7 @@ def fix(cfg: Config, repo: Path, inc: dict, base: str) -> tuple[Report, str]:
     bundle.unlink()
     res = _run(cfg, files, SCRIPT.format(command=cfg.agent.command), cfg.agent.timeout_s, "report.json")
     raw = _json(res.files["report.json"], "report.json")
-    report = Report(*(clean(str(raw.get(k) or "")).strip()[:n] for k, n in (("status", 40), ("cause", 2000), ("summary", 200), ("test", 300))))
+    report = Report(*(_said(cfg, raw.get(k))[:n] for k, n in (("status", 40), ("cause", 2000), ("summary", 200), ("test", 300))))
     if report.status not in STATUSES:
         raise BadAnswer(f"the report has an unknown status: {report.status!r}")
     commit = ""
@@ -140,7 +144,9 @@ def _squash(repo: Path, base: str, head: str, summary: str) -> str:
     """One commit with our own message and author. The agent's commit texts and in-between states stay behind."""
     if not g.ok(repo, "merge-base", "--is-ancestor", base, head):
         raise BadAnswer("its commit does not build on the code it was given")
-    title = re.sub(r"[^\x20-\x7e]", " ", summary).strip()[:100] or "Fix an error found in the logs"
+    # On the main branch a commit title can close issues, mention people and link anywhere.
+    title = re.sub(r"\S+://\S+|[@#]|\bGH-(?=\d)|[^\x20-\x7e]", " ", summary)
+    title = " ".join(title.split())[:100] or "Fix an error found in the logs"
     commit = g.git(repo, "commit-tree", f"{head}^{{tree}}", "-p", base, "-m", title).strip()
     g.git(repo, "update-ref", f"refs/nightwatchman/{commit}", commit)      # nothing else points to it yet
     return commit
@@ -154,7 +160,7 @@ def review(cfg: Config, repo: Path, inc: dict, base: str, head: str) -> tuple[bo
     res = _run(cfg, files, f"cd /work/repo && ( {cfg.agent.command} ) < /work/prompt.md", cfg.review.timeout_s, "review.json")
     raw = _json(res.files["review.json"], "review.json")
     problems = raw.get("problems")
-    problems = [clean(str(p))[:500] for p in problems[:10]] if isinstance(problems, list) else []
+    problems = [_said(cfg, p)[:500] for p in problems[:10]] if isinstance(problems, list) else []
     if raw.get("verdict") not in ("approve", "reject"):
         raise BadAnswer("the review has no verdict")
     return raw["verdict"] == "approve" and not problems, problems or ["rejected without a reason"]
@@ -164,7 +170,7 @@ def _run(cfg: Config, files: sandbox.Bundle, script: str, timeout: int, answer: 
     if cfg.agent.env and not any(os.environ.get(k) for k in cfg.agent.env):
         raise AgentDown(f"no key: set {' or '.join(cfg.agent.env)}")
     res = sandbox.run(cfg.agent_image, ["sh", "-c", script], files, timeout=timeout, hosts=cfg.agent.hosts,
-                      secrets=cfg.agent.env, cwd="/work", collect=True, owner=cfg.agent_image)
+                      secrets=cfg.agent.env, cwd="/work", collect=(answer, "fix.bundle"), owner=cfg.agent_image)
     if answer in res.files:
         return res
     output = clean(res.output).strip()
@@ -173,15 +179,25 @@ def _run(cfg: Config, files: sandbox.Bundle, script: str, timeout: int, answer: 
         if m := NO_QUOTA.search(output[-20_000:]):         # some agents wait for ever when their quota is used up
             raise AgentDown(f"it stopped answering after \"{m[0]}\"")
         raise BadAnswer(f"no answer within {timeout} s")
+    if "[the container ran out of memory]" in output:
+        raise BadAnswer("it ran out of memory")
     if res.code != 0:
-        raise AgentDown(f"the agent's command failed (exit {res.code}): {said}")
+        raise (AgentDown if NO_QUOTA.search(output[-20_000:]) else AgentCrashed)(f"the agent's command failed (exit {res.code}): {said}")
     raise BadAnswer(f"it finished without writing {answer}: {said}")
+
+
+def _said(cfg: Config, value) -> str:
+    """An agent's words are shown in public places. It has read strangers' text and holds a key."""
+    text = redact(clean(str(value or "")))
+    for key in cfg.agent.keys():
+        text = text.replace(key, "[REDACTED]")
+    return text.strip()
 
 
 def _json(data: bytes, name: str) -> dict:
     try:
         out = json.loads(data.decode("utf-8")) if len(data) < 100_000 else None
-    except ValueError:
+    except (ValueError, RecursionError):
         out = None
     if not isinstance(out, dict):
         raise BadAnswer(f"{name} is not a small JSON object")

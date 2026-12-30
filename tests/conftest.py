@@ -72,7 +72,9 @@ class Shop:
 
 
 @pytest.fixture
-def shop(tmp_path):
+def shop(tmp_path, request, monkeypatch):
+    if "images" not in request.fixturenames:
+        monkeypatch.setattr(sandbox, "sweep", lambda owner: None)            # the logic tests must not need Docker
     s = Shop(tmp_path)
     s.w.tick()                                    # the first look at a log only remembers where it ends
     yield s
@@ -87,11 +89,10 @@ def local(monkeypatch):
             with tarfile.open(fileobj=io.BytesIO(tree)) as t:
                 t.extractall(d, filter="data")
             for name, data in (replace or {}).items():
-                (Path(d) / name).write_bytes(data)
+                (Path(d) / name).unlink() if data is None else (Path(d) / name).write_bytes(data)
             p = subprocess.run([sys.executable if a == "python" else a for a in argv], cwd=d, capture_output=True, text=True)
             return sandbox.Result(p.returncode, p.stdout + p.stderr)
     monkeypatch.setattr(gates, "run_tests", run_tests)
-    monkeypatch.setattr(sandbox, "sweep", lambda owner: None)
     monkeypatch.setattr(shutil, "which", lambda name, _w=shutil.which: None if name == "gitleaks" else _w(name))
 
 

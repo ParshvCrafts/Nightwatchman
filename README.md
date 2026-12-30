@@ -87,7 +87,7 @@ was tried.
 | secrets | something in the diff that looks like a key |
 | red | a new test that already passes without the fix, so it shows nothing |
 | green | a new test that fails with the fix |
-| suite | any test that passed before and now fails, or fewer tests than before |
+| suite | any test that passed before and now fails. The old tests run once exactly as they are on main, so emptying or replacing one does not help |
 | review | what tests cannot see: a symptom hidden, a cause left in place, a change nobody asked for |
 
 The suite also runs on your main branch *before* an agent is started. If it cannot pass there, no fix could ever pass, so
@@ -151,7 +151,7 @@ for a bug no log shows, `pause`, and `health`, which fails when the watchman its
 Version 0.1, a young project. What has been checked:
 
 - The test suite passes on Windows 11 with Python 3.13 and in Linux containers with Python 3.11, including the sandbox
-  tests against a real Docker. Fourteen kinds of bad patch are each refused by the check that is meant to refuse them.
+  tests against a real Docker. Nineteen kinds of bad patch are each refused by the check that is meant to refuse them.
 - From a clean clone, OpenCode with a free model found and fixed the demo's bug.
 - Real pull requests on GitHub: opened, squash-merged, noticed, and the alarm when the error came back.
 - The three kinds of log and the pytest and node runners, each against the real thing.

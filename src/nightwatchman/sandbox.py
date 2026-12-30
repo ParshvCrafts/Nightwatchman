@@ -22,7 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 UID = 10001                              # not root, and nobody on your machine
-OUT_LIMIT = 100_000_000                  # bytes read back from /work/out
+OUT_LIMIT = 100_000_000                  # bytes read back per file
+OUT_SECONDS = 120
 LOG_LIMIT = 400_000                      # bytes of output kept (the end of it)
 PROXY_IMAGE = "python:3.12-alpine"
 LABEL = "nightwatchman"
@@ -72,8 +73,8 @@ class Bundle:
         self.tar.addfile(info, io.BytesIO(data))
         return self
 
-    def add_tree(self, archive: bytes, replace: dict[str, bytes] | None = None) -> Bundle:
-        """A `git archive` under work/repo, with `replace` files put over it."""
+    def add_tree(self, archive: bytes, replace: dict[str, bytes | None] | None = None) -> Bundle:
+        """A `git archive` under work/repo, with `replace` files put over it (None leaves a file out)."""
         with tarfile.open(fileobj=io.BytesIO(archive)) as src:
             for m in src:
                 if m.name in (replace or {}):
@@ -84,6 +85,8 @@ class Bundle:
                 self.tar.addfile(m, data)
         made = set()
         for name, data in (replace or {}).items():
+            if data is None:
+                continue
             for parent in reversed([str(p) for p in Path(name).parents if str(p) != "."]):
                 if parent not in made:
                     made.add(parent)
@@ -101,10 +104,10 @@ class Bundle:
 
 
 def run(image: str, argv: list[str], files: Bundle, *, timeout: int, hosts: list[str] | None = None,
-        secrets: list[str] | None = None, cwd: str = "/work/repo", collect: bool = False, owner: str = "") -> Result:
+        secrets: list[str] | None = None, cwd: str = "/work/repo", collect: tuple[str, ...] = (), owner: str = "") -> Result:
     """Run argv in a fresh container. `hosts` opens the proxy to those hosts; `secrets` are names of environment
     variables passed through (by name, so their values never appear on a command line); `owner` marks the container
-    so that sweep() finds it if this process dies."""
+    so that sweep() finds it if this process dies; `collect` names the files to bring back from /work/out."""
     name = f"nightwatchman-{uuid.uuid4().hex[:12]}"
     created = []                                            # what to clean up, newest last
     try:
@@ -122,7 +125,7 @@ def run(image: str, argv: list[str], files: Bundle, *, timeout: int, hosts: list
                "--env", "PYTHONDONTWRITEBYTECODE=1", *extra, "--entrypoint", argv[0], image, *argv[1:])
         files.send(name)
         code, output, timed_out = _start(name, timeout)
-        return Result(code, output, _read_out(name) if collect else {}, timed_out)
+        return Result(code, output, {f: data for f in collect if (data := _read_out(name, f)) is not None}, timed_out)
     finally:
         for args in reversed(created):
             docker(*args, check=False)
@@ -130,7 +133,8 @@ def run(image: str, argv: list[str], files: Bundle, *, timeout: int, hosts: list
 
 def _open_proxy(name: str, network: str, hosts: list[str], created: list, label: str) -> None:
     created.append(("network", "rm", network))
-    docker("network", "create", "--internal", "--label", label, network)
+    # "internal" alone still gives the host an address in this network, and with it a way to every service on the host.
+    docker("network", "create", "--internal", "-o", "com.docker.network.bridge.inhibit_ipv4=true", "--label", label, network)
     created.append(("rm", "-f", "-v", f"{name}-proxy"))
     docker("create", "--name", f"{name}-proxy", "--label", label, "--network", "bridge", "--cap-drop", "ALL",
            "--security-opt", "no-new-privileges", "--memory", "256m", "--pids-limit", "64", "--user", f"{UID}:{UID}",
@@ -184,27 +188,26 @@ def _start(name: str, timeout: int) -> tuple[int, str, bool]:
     return int(state[0]), output, timed_out
 
 
-def _read_out(name: str) -> dict[str, bytes]:
-    """Regular files directly in /work/out, by name. Read from a stream with a size limit; links are never followed."""
-    p = subprocess.Popen(["docker", "cp", f"{name}:/work/out", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    files, total = {}, 0
+def _read_out(name: str, file: str) -> bytes | None:
+    """One regular file from /work/out, or None. Links are not followed, and a folder of that name is not read."""
+    p = subprocess.Popen(["docker", "cp", f"{name}:/work/out/{file}", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    deadline = threading.Timer(OUT_SECONDS, p.kill)         # the agent decides what lies there, so it may be made to stall
+    deadline.start()
     try:
         with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
-            for m in tar:
-                parts = m.name.split("/")
-                if not m.isreg() or len(parts) != 2:
-                    continue
-                total += m.size
-                if total > OUT_LIMIT:
-                    raise SandboxError("the agent returned more data than allowed")
-                files[parts[1]] = tar.extractfile(m).read()
-    except tarfile.TarError as e:
-        raise SandboxError(f"could not read the result: {e}") from None
+            m = tar.next()
+            if m is None or not m.isreg():
+                return None
+            if m.size > OUT_LIMIT:
+                raise SandboxError(f"{file} is larger than allowed")
+            return tar.extractfile(m).read()
+    except tarfile.TarError:
+        return None                                         # no such file
     finally:
-        p.stdout.close()
+        deadline.cancel()
         p.kill()
+        p.stdout.close()
         p.wait(30)
-    return files
 
 
 def sweep(owner: str) -> None:

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import traceback
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,6 +20,7 @@ from .config import Config
 from .store import Store, now
 
 AGENT_PAUSE = timedelta(hours=1)
+CRASHES = 3                              # in a row on one incident, before it costs an attempt
 
 
 class Busy(Exception):
@@ -101,31 +103,49 @@ class Watchman:
                 self.store.set(inc["id"], "approved", "the last run was interrupted before the merge")
 
     def _follow_up(self) -> None:
-        if not any(self.store.all(s) for s in ("pr_open", "approved", "watching")):
+        """Watching comes first, and one that cannot be looked up does not stop the others."""
+        todo = [i for s in ("watching", "pr_open", "approved") for i in self.store.all(s)]
+        if not todo:
             return
         try:
             main = g.refresh(self.repo, self.cfg.repo.url, self.cfg.repo.branch)
-            ship.follow_prs(self.cfg, self.store, self.repo, main)
-            for inc in self.store.all("approved"):
-                self._merge(inc)
-            ship.watch(self.cfg, self.store, self.repo, self.tell)
-        except (g.GitError, ship.ShipError) as e:
-            self.store.event(None, "follow_up_failed", error=str(e)[:300])
+        except g.GitError as e:
             self.tell_daily("follow_up", f"I could not check on earlier fixes: {e}")
+            return
+        for inc in todo:
+            try:
+                if inc["status"] == "watching":
+                    ship.watch(self.cfg, self.store, self.repo, inc, self.tell)
+                elif inc["status"] == "pr_open":
+                    ship.follow_pr(self.store, self.repo, main, inc)
+                else:
+                    self._merge(inc)
+            except (g.GitError, ship.ShipError, sandbox.SandboxError) as e:
+                self.store.event(inc["id"], "follow_up_failed", error=str(e)[:300])
+                self.tell_daily(f"follow_up:{inc['id']}", f"Incident {inc['id']}: I could not check on its fix: {e}")
 
     def _next(self) -> dict | None:
         t = now().isoformat()
         if self.store.meta("agent_down_until") > t:
             return None
         midnight = now().replace(hour=0, minute=0, second=0, microsecond=0)
-        left = self.cfg.limits.agent_runs_per_day - self.store.count_since("agent_answered", midnight)
+        # Counted when it starts, so that a crash of this program cannot hide a run. Known outages are taken off again.
+        used = self.store.count_since("agent_started", midnight) - self.store.count_since("agent_outage", midnight)
+        left = self.cfg.limits.agent_runs_per_day - used
         waiting = [i for i in self.store.all("in_review") if (i["next_try_at"] or "") <= t]
         if left > 0 and waiting:
             return waiting[0]
         if left < 2:                                      # a fix that could not be reviewed today is started tomorrow
             return None
         ready = [i for i in self.store.all("open") if (i["next_try_at"] or "") <= t]
-        return min(ready, key=lambda i: (-i["count"], i["first_seen"]), default=None)
+        return min(ready, key=lambda i: (self._crashes(i["id"]), -i["count"], i["first_seen"]), default=None)
+
+    def _crashes(self, iid: int) -> int:
+        """How often the agent has crashed on this incident since it last answered."""
+        n = 0
+        for e in self.store.events(iid):
+            n = 0 if e["event"] == "agent_answered" else n + (e["event"] == "agent_crashed")
+        return n
 
     # ---- one incident --------------------------------------------------------------------------------------------
     def _guarded(self, inc: dict, step) -> None:
@@ -137,12 +157,24 @@ class Watchman:
             self.store.event(iid, "agent_answered", problem=str(e)[:300])
             self._retry(iid, str(e))
         except agent.AgentDown as e:
+            self.store.event(iid, "agent_crashed" if isinstance(e, agent.AgentCrashed) else "agent_outage", error=str(e)[:300])
+            if self._crashes(iid) >= CRASHES:
+                self.store.event(iid, "agent_answered", problem="crashed too often")
+                self._retry(iid, f"the agent crashed on this {CRASHES} times in a row: {e}")
+                return
             self.store.set_meta("agent_down_until", (now() + AGENT_PAUSE).isoformat())
             self._later(iid, f"the agent is not available: {e}")
             self.tell_daily("agent", f"The agent is not available, so nothing gets fixed: {e}\nI try again every hour.")
         except (sandbox.SandboxError, g.GitError, ship.ShipError) as e:
             self._later(iid, f"{type(e).__name__}: {e}")
             self.tell_daily("setup", f"Something around the agent is broken, so nothing gets fixed: {e}")
+        except Exception as e:  # noqa: BLE001 - a mistake in this program must not send one incident round for ever
+            self.store.event(iid, "error", traceback=traceback.format_exc()[-3000:])
+            self._retry(iid, f"{type(e).__name__}: {e}")
+
+    def _still(self, iid: int, status: str) -> bool:
+        """You may have ignored it while an agent was working."""
+        return self.store.get(iid)["status"] == status
 
     def _work(self, inc: dict) -> None:
         iid, attempt = inc["id"], inc["attempts"] + 1
@@ -154,9 +186,12 @@ class Watchman:
             return
         words = re.sub(r"[^a-z0-9]+", "-", inc["message"].lower()).strip("-")[:40].strip("-")
         self.store.set(iid, "working", f"attempt {attempt}", base_sha=base, branch=f"nightwatchman/{iid}-{words or 'fix'}")
+        self.store.event(iid, "agent_started", role="fix")
         report, head = agent.fix(self.cfg, self.repo, inc, base)
         self.store.event(iid, "agent_answered", role="fix", attempt=attempt, **asdict(report), commit=head)
         self.store.update(iid, report=json.dumps(asdict(report)))
+        if not self._still(iid, "working"):
+            return
         if report.status == "not_a_bug":
             self.store.set(iid, "dormant", f"not a bug: {report.cause}")
             self.tell(f"Incident {iid} is not a bug, according to the agent: {report.cause}\nIt wakes up if the error returns.")
@@ -176,25 +211,28 @@ class Watchman:
         v = gates.judge(self.repo, base, head, inc["report"]["test"], inc["message"], self.cfg, main)
         checks = [asdict(c) for c in v.checks]
         self.store.event(iid, "checks", ok=v.ok, checks=checks)
-        report = {**inc["report"], "checks": checks, "size": v.change.size, "already_red": v.already_red, "flaky": v.flaky}
+        report = {**inc["report"], "checks": checks, "already_red": v.already_red, "flaky": v.flaky}
         self.store.update(iid, report=json.dumps(report), fix_sha=head)
         if not v.ok:
             return self._retry(iid, v.why)
-        rule = self.cfg.review.when
-        if rule == "always" or (rule == "larger" and (v.change.size != "small" or v.flaky or v.already_red)):
-            self.store.set(iid, "in_review", "passed the checks", next_try_at=None)
-            return self._review(self.store.get(iid))
-        why = "small" if rule == "larger" else "turned off"
-        self.store.set(iid, "in_review", "no review needed", next_try_at=None)
-        self._reviewed(iid, f"not reviewed by a second agent ({why})")
+        if not self._still(iid, "working"):
+            return
+        self.store.set(iid, "in_review", "passed the checks", next_try_at=None)
+        if self.cfg.review.when == "always":
+            self._review(self.store.get(iid))
+        else:
+            self._reviewed(iid, "not reviewed by a second agent (turned off)")
 
     def _review(self, inc: dict) -> None:
         """Its own state: when the reviewer is not available, the checked fix waits instead of being written again."""
         iid = inc["id"]
         if any(c["name"] == "review" for c in inc["report"]["checks"]):       # approved before; only the delivery failed
             return self._deliver(iid)
+        self.store.event(iid, "agent_started", role="review")
         approved, problems = agent.review(self.cfg, self.repo, inc, inc["base_sha"], inc["fix_sha"])
         self.store.event(iid, "agent_answered", role="review", approved=approved, problems=[] if approved else problems)
+        if not self._still(iid, "in_review"):
+            return
         if not approved:
             return self._retry(iid, "review: " + "; ".join(problems))
         self._reviewed(iid, "a second agent read the change and approved it")
@@ -215,13 +253,13 @@ class Watchman:
             ship.open_pr(self.cfg, self.store, self.repo, self.store.get(iid), self.tell)
 
     def _merge(self, inc: dict) -> None:
-        def rejudge(main: str, head: str) -> str:
+        def rejudge(main: str, head: str) -> tuple[str, bool]:
             b = self._baseline(main)
             if b.problem or b.red:
-                return b.problem or "tests on main are failing"
+                return b.problem or "tests on main are failing", False
             v = gates.judge(self.repo, main, head, inc["report"]["test"], inc["message"], self.cfg, b)
             self.store.event(inc["id"], "checks", ok=v.ok, checks=[asdict(c) for c in v.checks], why="main moved")
-            return v.why
+            return v.why, bool(v.flaky)
         ship.merge(self.cfg, self.store, self.repo, inc, self.tell, rejudge)
 
     def _baseline(self, base: str) -> gates.Baseline:
@@ -241,11 +279,17 @@ class Watchman:
         (folder / f"{iid}.patch").write_bytes(g.git(self.repo, "diff", "--binary", base, head, text=False))
 
     def _later(self, iid: int, note: str) -> None:
-        """Not the incident's fault: try again later, no attempt spent. A fix that waits for its review keeps waiting."""
-        status = "in_review" if self.store.get(iid)["status"] == "in_review" else "open"
-        self.store.set(iid, status, note, next_try_at=self._soon())
+        """Not the incident's fault: try again later, no attempt spent. Only work in progress goes back; a fix that waits for
+        its review keeps waiting, and one that is on its way to main is picked up where it stopped."""
+        status = self.store.get(iid)["status"]
+        if status in ("open", "working", "in_review"):
+            self.store.set(iid, "in_review" if status == "in_review" else "open", note, next_try_at=self._soon())
+        else:
+            self.store.event(iid, "interrupted", note=note)
 
     def _retry(self, iid: int, why: str) -> None:
+        if self.store.get(iid)["status"] not in ("open", "working", "in_review"):
+            return self._later(iid, why)
         attempts = self.store.get(iid)["attempts"] + 1
         if attempts >= self.cfg.limits.attempts:
             self.store.set(iid, "needs_human", why, feedback=why, attempts=attempts)

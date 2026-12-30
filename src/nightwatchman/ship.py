@@ -22,24 +22,23 @@ class ShipError(Exception):
     pass
 
 
-def plain(text: str) -> str:
-    """Agent text for a pull request: no mentions, no HTML, no links that close other issues."""
-    text = re.sub(r"[<>`]", "'", " ".join(str(text).split()))
-    return text.replace("@", "@\u200b").replace("#", "#\u200b")
+def quoted(text: str) -> str:
+    """A stranger's or an agent's text as inline code, where GitHub follows no mention, link, image or issue number."""
+    return "`" + " ".join(str(text).split()).replace("`", "'").replace("|", "\\|") + "`"
 
 
 def body(inc: dict) -> str:
     r = inc["report"]
-    rows = "\n".join(f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {plain(c['detail'])} |" for c in r["checks"])
+    rows = "\n".join(f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {quoted(c['detail'])} |" for c in r["checks"])
     notes = ""
     if r.get("already_red"):
-        notes += f"\n\nAlready failing on the main branch, so not judged: {plain(', '.join(r['already_red'][:8]))}"
+        notes += f"\n\nAlready failing on the main branch, so not judged: {quoted(', '.join(r['already_red'][:8]))}"
     if r.get("flaky"):
-        notes += f"\n\nFailed once with this fix and passed on a second full run: {plain(', '.join(r['flaky'][:8]))}"
-    return (f"**The error**, seen {inc['count']} time(s) in `{plain(inc['source'])}`:\n\n> {plain(inc['message'])}\n\n"
-            f"**The cause, according to the agent that wrote this fix**\n\n> {plain(r['cause'])}\n\n"
+        notes += f"\n\nFailed once with this fix and passed on a second full run: {quoted(', '.join(r['flaky'][:8]))}"
+    return (f"**The error**, seen {inc['count']} time(s) in {quoted(inc['source'])}:\n\n> {quoted(inc['message'])}\n\n"
+            f"**The cause, according to the agent that wrote this fix**\n\n> {quoted(r['cause'])}\n\n"
             f"**What was checked, outside the agent's reach**\n\n| | Check | Result |\n|---|---|---|\n{rows}{notes}\n\n"
-            f"Regression test: `{plain(r['test'])}`\n\nMerging is your decision. If the error returns afterwards, "
+            f"Regression test: {quoted(r['test'])}\n\nMerging is your decision. If the error returns afterwards, "
             f"incident {inc['id']} opens again.\n")
 
 
@@ -70,21 +69,31 @@ def open_pr(cfg: Config, store: Store, repo: Path, inc: dict, tell) -> None:
     tell(f"Incident {inc['id']}: a tested fix is waiting for you: {url}")
 
 
-def follow_prs(cfg: Config, store: Store, repo: Path, main: str) -> None:
+def follow_pr(store: Store, repo: Path, main: str, inc: dict) -> None:
     """Notice what you did with a pull request: merged means watch for the error, closed means you said no."""
-    for inc in store.all("pr_open"):
-        state, sha, at = "", inc["fix_sha"], now().isoformat()
-        if inc["pr_url"]:
-            pr = json.loads(gh("pr", "view", inc["pr_url"], "--json", "state,mergeCommit,mergedAt"))
-            state = pr["state"]
-            if state == "MERGED":
-                sha, at = pr["mergeCommit"]["oid"], datetime.fromisoformat(pr["mergedAt"].replace("Z", "+00:00")).isoformat()
-        elif g.ok(repo, "merge-base", "--is-ancestor", inc["fix_sha"], main):
-            state = "MERGED"
+    state, sha, at = "", inc["fix_sha"], now().isoformat()
+    if inc["pr_url"]:
+        pr = json.loads(gh("pr", "view", inc["pr_url"], "--json", "state,mergeCommit,mergedAt"))
+        state = pr["state"]
         if state == "MERGED":
-            store.set(inc["id"], "watching", "you merged it", shipped_sha=sha, shipped_base=None, shipped_at=at, recurred_at=None)
-        elif state == "CLOSED":
-            store.set(inc["id"], "ignored", "you closed the pull request")
+            sha, at = pr["mergeCommit"]["oid"], datetime.fromisoformat(pr["mergedAt"].replace("Z", "+00:00")).isoformat()
+    elif merged := _landed(repo, inc, main):
+        state, sha = "MERGED", merged
+    if state == "MERGED":
+        store.set(inc["id"], "watching", "you merged it", shipped_sha=sha, shipped_base=None, shipped_at=at, recurred_at=None)
+    elif state == "CLOSED":
+        store.set(inc["id"], "ignored", "you closed the pull request")
+
+
+def _landed(repo: Path, inc: dict, main: str) -> str:
+    """The commit on main that has the fix, also when it was squashed or rebased on the way there."""
+    if g.ok(repo, "merge-base", "--is-ancestor", inc["fix_sha"], main):
+        return inc["fix_sha"]
+    same = g.patch_id(repo, inc["base_sha"], inc["fix_sha"])
+    for sha in g.git(repo, "rev-list", "--no-merges", "-n", "200", f"{inc['base_sha']}..{main}").split():
+        if g.patch_id(repo, f"{sha}^", sha) == same:
+            return sha
+    return ""
 
 
 def deploy(cfg: Config, repo: Path, sha: str) -> None:
@@ -116,14 +125,23 @@ def merge(cfg: Config, store: Store, repo: Path, inc: dict, tell, rejudge) -> No
             g.git(repo, "rebase", "--abort", check=False)
             store.set(iid, "open", "main changed the same code; the fix is written again")
             return
-        if why := rejudge(main, head):
+        why, unsure = rejudge(main, head)
+        if why:
             store.set(iid, "open", f"main moved and the fix no longer passes: {why}", feedback=why)
             return
         store.update(iid, fix_sha=head, base_sha=main)
+        if unsure:                                       # green proves less now, so a person decides
+            open_pr(cfg, store, repo, store.get(iid), tell)
+            return
     store.set(iid, "shipping", shipped_sha=head, shipped_base=main, shipped_at=None, recurred_at=None)
     try:
         g.net(repo, "push", "-q", "origin", f"{head}:refs/heads/{cfg.repo.branch}")
-    except g.GitError as e:                              # someone pushed first, or the remote said no
+    except g.GitError as e:
+        main = g.refresh(repo, cfg.repo.url, cfg.repo.branch)
+        if g.ok(repo, "merge-base", "--is-ancestor", head, main):       # it did arrive; only the answer got lost
+            finish(cfg, store, repo, store.get(iid), tell)
+            return
+        # Someone pushed first, or the remote said no.
         tries = store.meta(f"pushes:{iid}", "0")
         store.set_meta(f"pushes:{iid}", str(int(tries) + 1))
         if int(tries) + 1 >= MAX_PUSHES:
@@ -140,7 +158,7 @@ def finish(cfg: Config, store: Store, repo: Path, inc: dict, tell) -> None:
     iid, sha = inc["id"], inc["shipped_sha"]
     try:
         deploy(cfg, repo, sha)
-    except ShipError as e:
+    except (ShipError, g.GitError) as e:
         store.set(iid, "needs_human", f"merged as {sha[:10]}, but {e}")
         tell(f"Incident {iid}: the fix is merged ({sha[:10]}) but not live: {e}")
         return
@@ -151,20 +169,20 @@ def finish(cfg: Config, store: Store, repo: Path, inc: dict, tell) -> None:
          f"I am watching the log for {cfg.ship.watch_hours:g} hours and undo it if the error returns.")
 
 
-def watch(cfg: Config, store: Store, repo: Path, tell) -> None:
-    for inc in store.all("watching"):
-        iid = inc["id"]
-        shipped = datetime.fromisoformat(inc["shipped_at"])
-        came_back = inc["recurred_at"] and datetime.fromisoformat(inc["recurred_at"]) > shipped + timedelta(seconds=cfg.ship.grace_s)
-        if came_back and inc["shipped_base"]:
-            undo(cfg, store, repo, inc, tell)
-        elif came_back:                                  # you merged it, so undoing it is your call as well
-            store.set(iid, "needs_human", "the error came back after the fix was merged")
-            tell(f"Incident {iid}: the error came back after you merged the fix. Look at it again: {inc['message'][:200]}")
-        elif now() - shipped > timedelta(hours=cfg.ship.watch_hours):
-            if store.meta(f"active:{inc['source']}") > inc["shipped_at"]:
-                store.set(iid, "done", f"no recurrence in {cfg.ship.watch_hours:g} hours")
-            # else: the log has been silent since. Silence is not proof, so keep watching.
+def watch(cfg: Config, store: Store, repo: Path, inc: dict, tell) -> None:
+    iid = inc["id"]
+    shipped = datetime.fromisoformat(inc["shipped_at"])
+    came_back = inc["recurred_at"] and datetime.fromisoformat(inc["recurred_at"]) > shipped + timedelta(seconds=cfg.ship.grace_s)
+    if came_back and inc["shipped_base"]:
+        undo(cfg, store, repo, inc, tell)
+    elif came_back:                                      # you merged it, so undoing it is your call as well
+        store.set(iid, "needs_human", "the error came back after the fix was merged")
+        tell(f"Incident {iid}: the error came back after you merged the fix. Look at it again: {inc['message'][:200]}")
+    elif now() - shipped > timedelta(hours=cfg.ship.watch_hours):
+        has_log = inc["source"] in {s.name for s in cfg.sources}         # one you filed by hand has none
+        if not has_log or store.meta(f"active:{inc['source']}") > inc["shipped_at"]:
+            store.set(iid, "done", f"no recurrence in {cfg.ship.watch_hours:g} hours")
+        # else: the log has been silent since. Silence is not proof, so keep watching.
 
 
 def undo(cfg: Config, store: Store, repo: Path, inc: dict, tell) -> None:

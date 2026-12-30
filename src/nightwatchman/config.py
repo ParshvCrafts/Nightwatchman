@@ -5,6 +5,7 @@ A misspelt setting stops the start with a message that names it.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shlex
 import tomllib
@@ -57,10 +58,14 @@ class Agent:
     hosts: list[str] = field(default_factory=list)         # the only hosts it may reach (HTTPS)
     timeout_s: int = 2700
 
+    def keys(self) -> list[str]:
+        """The values of its keys, to look for them where they do not belong."""
+        return [v for name in self.env if len(v := os.environ.get(name, "")) >= 8]
+
 
 @dataclass
 class Review:
-    when: str = "always"                # always | larger (small fixes skip it) | never (pull requests only)
+    when: str = "always"                # always | never (pull requests only)
     timeout_s: int = 1200
 
 
@@ -183,10 +188,10 @@ def parse(raw: dict, home: Path) -> Config:
     for h in agent.hosts:
         if not re.fullmatch(r"[a-z0-9.-]+", h):
             raise ConfigError(f"agent.hosts: {h!r} must be a plain host name")
-    _choice("review.when", made["review"].when, ("always", "larger", "never"))
+    _choice("review.when", made["review"].when, ("always", "never"))
     _choice("ship.mode", made["ship"].mode, ("pr", "auto"))
     if made["ship"].mode == "auto" and made["review"].when == "never":
-        raise ConfigError("ship.mode = \"auto\" needs a review: set review.when to \"always\" or \"larger\"")
+        raise ConfigError("ship.mode = \"auto\" needs a review: set review.when to \"always\"")
     if not sources:
         raise ConfigError("no [[sources]]: add at least one log to read")
     names = set()

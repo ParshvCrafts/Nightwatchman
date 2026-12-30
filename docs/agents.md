@@ -55,6 +55,7 @@ What the command finds and what it has to leave behind:
 - For a review it writes `/work/out/review.json`: `{"verdict": "approve", "problems": []}`.
 
 The task text explains all of this to the model, so a general coding agent needs no extra prompt. A command that fails
-without an answer counts as an outage: the incident keeps its attempts, you hear about it once a day, and it is tried again every hour.
+without an answer counts as an outage: the incident keeps its attempts, you hear about it once a day, and it is tried again
+every hour. Three failures in a row on the same incident cost it an attempt.
 
 `src/nightwatchman/example/scripted_agent.py` is a complete agent in a few lines, without a model.

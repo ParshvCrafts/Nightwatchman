@@ -63,11 +63,29 @@ def test_an_agent_reaches_its_listed_host_and_no_other(images):
     assert allowed != "refused" and allowed != "URLError" and other == "refused" and plain == "403"
 
 
+def test_an_agent_cannot_reach_a_service_on_the_machine_it_runs_on(images):
+    """Docker gives the host an address in every network, an internal one too, unless it is told not to."""
+    server = sandbox.docker("run", "-d", "--rm", "--network", "host", "--label", "nightwatchman=test-host", sandbox.PROXY_IMAGE,
+                            "python", "-m", "http.server", "18765").decode().strip()
+    try:
+        code = """
+import socket
+me = socket.gethostbyname(socket.gethostname())
+for host in (me.rsplit(".", 1)[0] + ".1", "172.17.0.1"):
+    try: socket.create_connection((host, 18765), 3); print("OPEN")
+    except OSError: print("closed")"""
+        assert inside(code, hosts=["api.github.com"]).output.split() == ["closed", "closed"]
+    finally:
+        sandbox.docker("rm", "-f", server, check=False)
+
+
 def test_links_and_folders_in_the_answer_are_ignored(images):
     r = inside("""
 import os
 os.symlink("/etc/passwd", "/work/out/report.json"); os.mkdir("/work/out/sub"); open("/work/out/sub/x", "w").write("x")
-open("/work/out/fix.bundle", "w").write("ok")""", collect=True)
+os.mkdir("/work/out/review.json")
+open("/work/out/review.json/review.json", "w").write("{}")
+open("/work/out/fix.bundle", "w").write("ok")""", collect=("report.json", "fix.bundle", "review.json", "missing.json"))
     assert r.files == {"fix.bundle": b"ok"}
 
 

@@ -183,18 +183,20 @@ def collect(store: Store, sources: list[Source], tell) -> int:
         key = f"cursor:{s.name}"
         try:
             lines, cursor = READERS[s.type](s, store.meta(key))
-            lines = [Line(clean(ln.text), ln.at) for ln in lines]
+            # A file does not say when a line was written, only that it was after the last look. Taking that moment means
+            # the last words of the old version, read minutes after a deploy, do not count against the new one.
+            looked = store.meta(f"read_ok:{s.name}")
+            since = datetime.fromisoformat(looked) if s.type == "file" and looked else None
+            lines = [Line(clean(ln.text), since or ln.at) for ln in lines]
             before = json.loads(store.meta(f"context:{s.name}", '{"lines": [], "unfinished": 0}'))
-            old = [Line(t, now()) for t in before["lines"]]
+            old = [Line(t, since or now()) for t in before["lines"]]
             every = old + lines
             events, unfinished = find_events(every, s, len(old) - before["unfinished"]) if lines else ([], before["unfinished"])
             for ev in events:
                 store.record(fingerprint(s.name, ev), s.name, redact(ev.message), redact(ev.evidence), ev.at)
                 found += 1
             store.set_meta(key, cursor)
-            keep = max(CONTEXT, min(unfinished, 500))
-            store.set_meta(f"context:{s.name}", json.dumps(
-                {"lines": [redact(ln.text)[:2000] for ln in every[-keep:]], "unfinished": min(unfinished, keep)}))
+            store.set_meta(f"context:{s.name}", json.dumps(_context([ln.text for ln in every], min(unfinished, 500))))
             store.set_meta(f"read_ok:{s.name}", now().isoformat())
             if lines:
                 store.set_meta(f"active:{s.name}", max(ln.at for ln in lines).isoformat())
@@ -207,6 +209,15 @@ def collect(store: Store, sources: list[Source], tell) -> int:
                 tell(f"I cannot read the log \"{s.name}\" ({fails} tries in a row): {type(e).__name__}: {str(e)[:200]}. "
                      "Until this is fixed, its errors go unnoticed.")
     return found
+
+
+def _context(lines: list[str], unfinished: int) -> dict:
+    """What the next tick needs. Masked as blocks: line by line, only the first line of a private key looks like one."""
+    def mask(part: list[str]) -> list[str]:
+        return [t[:2000] for t in redact("\n".join(part)).split("\n")] if part else []
+    split_at = len(lines) - unfinished
+    tail = mask(lines[split_at:])
+    return {"lines": mask(lines[max(0, split_at - CONTEXT):split_at]) + tail, "unfinished": len(tail)}
 
 
 def blind(store: Store, sources: list[Source], older_than: timedelta) -> list[str]:

@@ -13,6 +13,8 @@ KEY_SHAPES = re.compile(
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
 PATTERNS = [
     PRIVATE_KEY,
+    re.compile(r"(?m)(?:^[A-Za-z0-9+/=]{16,}\n)+-----END [A-Z ]*PRIVATE KEY-----"),        # its first lines came earlier
+    re.compile(r"(?m)^[A-Za-z0-9+/]{60,}={0,2}$"),                                         # its middle
     re.compile(r"(?im)^(.*?\b(?:proxy-)?(?:authorization|set-cookie|cookie)\s*:\s*).+$"),
     KEY_SHAPES,
     re.compile(r"(?i)\b((?:bearer|basic)\s+)[\w.~+/-]{8,}=*"),
@@ -22,7 +24,7 @@ PATTERNS = [
 ]
 
 
-CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 def clean(text: str) -> str:

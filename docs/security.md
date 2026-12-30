@@ -11,11 +11,11 @@ often quotes a request. And it is a program with a shell. So nothing here relies
 | The checks, the database, the settings and the git credentials stay in the process outside | the judged must not hold the pen |
 | The agent's commit is read as data, checked by git, and rebuilt as one commit with our own author and message | hooks, settings and hidden history stay behind |
 | Tests run without a network | a test cannot call out or depend on the outside |
-| The agent reaches only the hosts you list, through a proxy in a separate container | it cannot send your code elsewhere directly |
+| The agent reaches only the hosts you list, through a proxy in a separate container, and not the machine it runs on | it cannot send your code elsewhere directly, or knock on your other services |
 | Containers run as an unprivileged user, without capabilities, with limits on memory, processes and time | a runaway job ends |
 | A fix can change only listed folders, never test settings, dependencies, CI or agent instructions | those decide what "passes" means |
 | Log text is stripped of terminal codes, common key shapes are masked, and it is fenced in the prompt | helps; not relied on |
-| Agent text in a pull request cannot mention people, close issues or contain HTML | it was written by a model that read strangers' text |
+| Log text and agent text appear in a pull request only as code, without keys; a commit title has no mentions, issue numbers or links | it was written by strangers, or by a model that read them |
 
 ## What it does not protect against
 
@@ -28,6 +28,8 @@ often quotes a request. And it is a program with a shell. So nothing here relies
   a check of quality, not a wall. The reviewer reads the test, and so should you before you merge.
 - **Two agents that make the same mistake.** The reviewer is a model too.
 - **A key in an unusual shape.** Masking and the diff scan match patterns. With gitleaks installed the diff is scanned with its rules as well.
+- **A full disk.** Memory, processes, time and the size of one file are limited, the total written is not. The container and what it wrote
+  are removed after the run.
 - **In auto mode, your deploy command runs code an agent wrote**, with the rights you gave it. That is the point of auto mode, and
   the reason it is off.
 

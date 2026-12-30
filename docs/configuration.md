@@ -59,20 +59,20 @@ can tell which tests fail, so with the others the suite has to be green on main.
 | `errors` | patterns that make a line an error, default `['\b(ERROR|CRITICAL|FATAL)\b']`. Python tracebacks are always found |
 | `ignore` | patterns that never count |
 
-Reading starts at the end of the log: errors from before the first run are history.
+A file does not say when a line was written, so its lines count from the moment of the last look. Reading starts at the end of the log: errors from before the first run are history.
 
 ## `[agent]` and `[review]`
 
 `agent.preset`, `model`, `command`, `install`, `env` and `hosts` are described in [agents.md](agents.md). `agent.timeout_s` is 2700.
 
-`review.when` is `"always"`, `"larger"` (small fixes skip it, see [auto-mode.md](auto-mode.md)) or `"never"` (pull requests only).
+`review.when` is `"always"` or `"never"`, which works for pull requests only and is noted in them.
 `review.timeout_s` is 1200.
 
 ## `[limits]`
 
 | Setting | Default | |
 |---|---|---|
-| `agent_runs_per_day` | `10` | fixes and reviews together, for all incidents. This is your cost limit |
+| `agent_runs_per_day` | `10` | fixes and reviews together, for all incidents, counted when they start. This is your cost limit |
 | `attempts` | `3` | per incident, then it waits for you |
 | `retry_after_min` | `30` | |
 | `files`, `lines` | `15`, `800` | the largest change that is accepted |

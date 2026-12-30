@@ -17,6 +17,8 @@ Start with pull requests. Switch when you have merged a few of its fixes without
   `NIGHTWATCHMAN_REPO`. It must exit with an error when the new version does not come up.
 - **Going back is only going back to older code.** Undo reverts a commit. It cannot bring back data or undo a message. Keep migrations
   and anything that sends or pays out of `editable`, or list them in `protected`.
+- **Everything on main may go live.** A fix or an undo deploys the main branch as it is, with whatever others have merged since
+  your last deploy. If main holds work that is not released on purpose, stay with pull requests.
 - **You read what it tells you.** Set `notify.command`.
 
 ## What still waits for you
@@ -26,9 +28,8 @@ Start with pull requests. Switch when you have merged a few of its fixes without
 - An error that came back. It is undone and not tried again.
 - A deploy that failed, or a push that was refused five times.
 
-`review.when = "larger"` lets small fixes skip the review: at most two existing files and 40 lines outside the tests,
-without imports, file access or network calls. Think twice. The checks prove that a test failed before and passes
-now. They do not prove that the test is about *this* error; only the reviewer asks that.
+The review cannot be turned off here. The checks prove that a test failed before and passes now. They do not prove that the test
+is about *this* error; only the reviewer asks that.
 
 ## If main moves
 
