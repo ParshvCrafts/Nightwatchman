@@ -90,8 +90,8 @@ was tried.
 | suite | any test that passed before and now fails. The old tests run once exactly as they are on main, so emptying or replacing one does not help |
 | review | what tests cannot see: a symptom hidden, a cause left in place, a change nobody asked for |
 
-The suite also runs on your main branch *before* an agent is started. If it cannot pass there, no fix could ever pass, so
-you hear about the setup instead of paying for fixes that will all be refused.
+The suite also runs on your main branch *before* an agent is started. Tests that already fail there are set aside, so no fix
+is blamed for them. If the suite cannot run at all, no agent is started and you hear about the setup.
 
 ### The locked room
 
