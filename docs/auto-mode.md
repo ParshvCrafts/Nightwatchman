@@ -8,13 +8,14 @@ watch_hours = 24
 ```
 
 With this, a fix that passed every check and the review is pushed to your main branch and deployed. Then the log is
-watched. If the same error comes back, that one commit is reverted, the revert is deployed, and you are told.
+watched for `watch_hours`. Errors in the first `grace_s` seconds do not count, because they may come from the restart. If the same error comes back, that one commit is reverted, the revert is deployed, and you are told.
 
 Start with pull requests. Switch when you have merged a few of its fixes without changing them, and when these are true:
 
 - **You would merge on green yourself.** The checks are your tests plus a reader. A bug your suite cannot see goes live.
 - **Your deploy is one command that can be repeated.** It gets the commit in `NIGHTWATCHMAN_SHA` and a checked-out copy in
-  `NIGHTWATCHMAN_REPO`. It must exit with an error when the new version does not come up.
+  `NIGHTWATCHMAN_REPO`. It must exit with an error when the new version does not come up. If a push to main deploys by itself,
+  leave `deploy` empty and set `grace_s` to more than that takes; otherwise the old version's errors undo a good fix.
 - **Going back is only going back to older code.** Undo reverts a commit. It cannot bring back data or undo a message. Keep migrations
   and anything that sends or pays out of `editable`, or list them in `protected`.
 - **Everything on main may go live.** A fix or an undo deploys the main branch as it is, with whatever others have merged since
@@ -34,7 +35,7 @@ is about *this* error; only the reviewer asks that.
 ## If main moves
 
 The commit that ships is the one that was checked. When someone pushed in the meantime, the fix is moved onto the new main,
-must still be the same change, and goes through all the checks again there.
+must still be the same change, and goes through every check again there. Only the review is not repeated.
 
 ## Undo by hand
 

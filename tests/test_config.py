@@ -40,7 +40,7 @@ def test_the_template_is_valid_once_filled_in(tmp_path, capsys):
 @pytest.mark.parametrize("preset, model, says", [
     ("claude", "", "claude -p --dangerously-skip-permissions"),
     ("claude", "sonnet", "claude -p --dangerously-skip-permissions --model sonnet"),
-    ("codex", "x; rm -rf /", "codex exec --sandbox danger-full-access --model 'x; rm -rf /' -"),
+    ("codex", "x; rm -rf /", "codex exec --skip-git-repo-check --sandbox danger-full-access --model 'x; rm -rf /' -"),
     ("opencode", "", "opencode run --auto --print-logs --log-level ERROR --model opencode/big-pickle")])
 def test_a_model_can_be_named_for_every_preset(tmp_path, preset, model, says):
     raw = {"repo": {"url": "x", "editable": ["src/"]}, "tests": {"image": "i"}, "sources": [{"path": "a.log"}],
@@ -63,3 +63,14 @@ def test_the_reviewer_can_be_another_model(tmp_path, agent, review, says):
             config.parse(raw, tmp_path)
     else:
         assert config.parse(raw, tmp_path).review.command == says
+
+
+def test_code_goes_only_to_the_model_you_named(tmp_path):
+    raw = {**OK, "agent": {"preset": "opencode", "model": "opencode/mine"}}
+    assert config.parse(raw, tmp_path).review.command.endswith("--model opencode/mine")
+
+
+def test_a_limit_that_leaves_no_room_for_a_review_is_refused(tmp_path):
+    with pytest.raises(config.ConfigError, match="at least 2"):
+        config.parse({**OK, "limits": {"agent_runs_per_day": 1}}, tmp_path)
+    config.parse({**OK, "limits": {"agent_runs_per_day": 1}, "review": {"when": "never"}}, tmp_path)

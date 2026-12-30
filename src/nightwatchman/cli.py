@@ -8,7 +8,6 @@ import sys
 import tempfile
 import time
 import traceback
-from datetime import timedelta
 from pathlib import Path
 
 from . import agent, collect, config, demo, gates, sandbox, ship
@@ -140,10 +139,7 @@ def cmd_status(args) -> int:
 
 def cmd_health(args) -> int:
     """For an outside monitor: exit code 1 when the watchman itself is not doing its job."""
-    w = Watchman(config.load(args.config))
-    problems = w.problems()
-    if w.store.meta("last_tick") < (now() - timedelta(hours=2)).isoformat():
-        problems.append("no complete run in the last 2 hours")
+    problems = Watchman(config.load(args.config)).problems()
     print("\n".join(problems) or "ok")
     return 1 if problems else 0
 

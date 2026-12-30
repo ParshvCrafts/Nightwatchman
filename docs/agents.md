@@ -17,7 +17,7 @@ key made for this, with a spending limit.
 **About free models.** The provider may keep what it reads and use it for training, and there is a daily limit. That is fine for
 the demo or for a repository that is public anyway. When the limit is reached, nothing is lost: the incident keeps its
 place and the next try is an hour later. The limit is per model, so the reviewer uses another one
-than the writer, and you can name both: `--model` and `--review-model` for the demo, `agent.model` and `review.model` in the
+than the writer unless you name a model, and you can name both: `--model` and `--review-model` for the demo, `agent.model` and `review.model` in the
 settings. `opencode models` lists the free ones.
 
 ## Change a part of a preset

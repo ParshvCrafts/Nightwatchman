@@ -2,6 +2,9 @@ import pytest
 from patches import BAD, GOOD, NAME, NEW_TEST, PAGE, TESTS
 
 from nightwatchman import gates
+from nightwatchman import git as g
+from nightwatchman.config import Tests
+from nightwatchman.runners import runner
 
 MESSAGE = "ZeroDivisionError: division by zero"
 
@@ -57,7 +60,7 @@ def test_a_flaky_test_is_run_again_and_reported(shop, local, monkeypatch):
         runs.append(argv)
         res = real(cfg, tree, argv, replace)
         if "-rfE" in argv and sum("-rfE" in a for a in runs) == 1:
-            return gates.sandbox.Result(1, "FAILED tests/test_page.py::test_flaky - x\n1 failed, 5 passed")
+            return gates.sandbox.Result(1, "short test summary info\nFAILED tests/test_page.py::test_flaky - x\n1 failed, 5 passed")
         return res
     monkeypatch.setattr(gates, "run_tests", once_red)
     v = judge(shop, GOOD)
@@ -96,3 +99,55 @@ def test_what_a_test_prints_cannot_act_on_your_terminal(shop, local):
     v = judge(shop, {**GOOD, "tests/test_page.py": TESTS + "\n\ndef test_t():\n    print('\\x1b]0;x\\x07\\x1b[2J')\n    assert average([]) == 1\n"},
               "tests/test_page.py::test_t")
     assert not v.ok and "\x1b" not in v.why
+
+
+# ---- found by the second independent review ------------------------------------------------------------------------
+@pytest.mark.parametrize("path", ["shop/poetry.lock", "shop/uv.lock", "shop/yarn.lock", "shop/pnpm-lock.yaml", "shop/Pipfile", "shop/go.mod",
+                                  "shop/Gemfile", "shop/environment.yml", "shop/Jenkinsfile", "shop/app.Dockerfile", "shop/constraints.txt"])
+def test_files_that_choose_dependencies_or_drive_ci_are_protected(shop, path):
+    assert gates.protected(path, shop.cfg)
+
+
+@pytest.mark.parametrize("path, stray", [
+    ("src/test_a.py", True), ("src/a_test.py", True), ("src/a.test.ts", True), ("src/test/a.js", True), ("src/test.mjs", True),
+    ("src/latest.py", False), ("src/contest.js", False), ("src/testing.py", False), ("src/attest/a.js", False)])
+def test_what_a_runner_would_pick_up_as_a_test(path, stray):
+    assert bool(gates.LOOKS_LIKE_TEST.search(path)) is stray
+
+
+def test_an_import_in_an_old_test_file_may_grow(shop, local):
+    grown = TESTS.replace("import pytest\n", "import pytest, json\n")
+    assert grown != TESTS
+    assert judge(shop, {**GOOD, "tests/test_page.py": grown + NEW_TEST}).ok
+
+
+def test_what_the_program_logs_is_not_the_name_of_a_failed_test(shop, local):
+    pay = "import logging\n\n\ndef charge():\n    logging.getLogger('shop').error('card declined')\n    return False\n"
+    shop.push_main({"shop/pay.py": pay, "tests/test_pay.py": "from shop.pay import charge\n\n\ndef test_charge():\n    assert charge()\n"})
+    main = gates.baseline(shop.w.repo, g.refresh(shop.w.repo, shop.cfg.repo.url, "main"), shop.cfg)
+    v = judge(shop, {**GOOD, "shop/pay.py": "import os\n" + pay}, main=main)        # the logged line number moves
+    assert v.ok and v.already_red == ["tests/test_pay.py::test_charge"], v.why
+
+
+def test_a_test_that_fails_now_and_then_is_not_excused(shop, monkeypatch):
+    runs = iter(["FAILED tests/a.py::one - x\nFAILED tests/a.py::two - x\n2 failed, 3 passed", "FAILED tests/a.py::two - x\n1 failed, 4 passed"])
+    main = g.refresh(shop.w.repo, shop.cfg.repo.url, "main")
+    monkeypatch.setattr(gates, "run_tests", lambda *a: gates.sandbox.Result(1, "short test summary info\n" + next(runs)))
+    assert gates.baseline(shop.w.repo, main, shop.cfg).red == ["tests/a.py::two"]
+
+
+def test_a_broken_case_of_a_parametrised_test_is_not_confused_with_its_neighbour():
+    out = "short test summary info\nFAILED tests/a.py::t[f - red] - assert x[1] == 2\nFAILED tests/a.py::t[f - green]\nERROR tests/b.py - boom\n"
+    assert runner(Tests()).failed_tests(out) == {"tests/a.py::t[f - red]", "tests/a.py::t[f - green]", "tests/b.py"}
+
+
+def test_tests_that_a_project_leaves_out_of_its_archives_still_run(shop, local):
+    shop.push_main({".gitattributes": "/tests export-ignore\n"})
+    assert gates.baseline(shop.w.repo, g.refresh(shop.w.repo, shop.cfg.repo.url, "main"), shop.cfg).passing == 5
+
+
+def test_a_node_test_that_cannot_load_shows_nothing(shop, monkeypatch):
+    shop.cfg.tests.runner = "node"
+    monkeypatch.setattr(gates, "run_tests", lambda *a: gates.sandbox.Result(1, "Error [ERR_MODULE_NOT_FOUND]: x\n# fail 1\n"))
+    v = judge(shop, {"tests/a.test.js": "import './missing.js'\n"}, "tests/a.test.js::a")
+    assert v.checks[-1].name == "red" and "could not run" in v.why

@@ -5,13 +5,16 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import collect
 from . import git as g
 from .config import Config
+from .redact import clean, redact
 from .store import Store, now
 
 GITHUB = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?$")
@@ -43,7 +46,10 @@ def body(inc: dict) -> str:
 
 
 def gh(*args: str, input: str | None = None) -> str:
-    p = subprocess.run(["gh", *args], input=input, capture_output=True, text=True, encoding="utf-8", timeout=120)
+    try:
+        p = subprocess.run(["gh", *args], input=input, capture_output=True, text=True, encoding="utf-8", timeout=120)
+    except subprocess.TimeoutExpired:
+        raise ShipError(f"gh {' '.join(args[:2])} timed out") from None
     if p.returncode != 0:
         raise ShipError(f"gh {' '.join(args[:2])} failed: {p.stderr.strip()[-300:]}")
     return p.stdout
@@ -76,6 +82,8 @@ def follow_pr(store: Store, repo: Path, main: str, inc: dict) -> None:
         pr = json.loads(gh("pr", "view", inc["pr_url"], "--json", "state,mergeCommit,mergedAt"))
         state = pr["state"]
         if state == "MERGED":
+            if not pr["mergeCommit"]:
+                return                                     # GitHub is still working it out; ask again next time
             sha, at = pr["mergeCommit"]["oid"], datetime.fromisoformat(pr["mergedAt"].replace("Z", "+00:00")).isoformat()
     elif merged := _landed(repo, inc, main):
         state, sha = "MERGED", merged
@@ -101,14 +109,37 @@ def deploy(cfg: Config, repo: Path, sha: str) -> None:
         return
     g.git(repo, "checkout", "-q", "--force", "--detach", sha)
     env = {**os.environ, "NIGHTWATCHMAN_SHA": sha, "NIGHTWATCHMAN_REPO": str(repo)}
-    try:
-        p = subprocess.run(cfg.ship.deploy, shell=True, cwd=cfg.home, env=env, capture_output=True,
-                           timeout=cfg.ship.deploy_timeout_s)
-    except subprocess.TimeoutExpired:
-        raise ShipError(f"the deploy command did not finish in {cfg.ship.deploy_timeout_s} s") from None
-    if p.returncode != 0:
-        raise ShipError(f"the deploy command failed (exit {p.returncode}): "
-                        f"{(p.stdout + p.stderr).decode('utf-8', 'replace').strip()[-300:]}")
+    code, output = shell(cfg.ship.deploy, cfg.ship.deploy_timeout_s, cwd=cfg.home, env=env)
+    if code is None:
+        raise ShipError(f"the deploy command did not finish in {cfg.ship.deploy_timeout_s} s")
+    if code != 0:
+        raise ShipError(f"the deploy command failed (exit {code}): {redact(output.strip()[-300:])}")
+
+
+def shell(command: str, timeout: float, input: bytes = b"", cwd: Path | None = None, env=None) -> tuple[int | None, str]:
+    """One of your own commands: (exit code or None when its time was up, output). The output goes to a file, because a server
+    that the command leaves running would keep a pipe open, and we would wait for as long as it lives."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as inp:
+        inp.write(input)
+        inp.seek(0)
+        p = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdin=inp, stdout=out, stderr=out, start_new_session=True)
+        try:
+            code = p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            code = None
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            else:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait(30)
+        out.seek(0, os.SEEK_END)
+        out.seek(max(0, out.tell() - 20_000))
+        return code, clean(out.read().decode("utf-8", "replace"))
+
+
+def unsure(report: dict) -> bool:
+    """A test was red on main, or failed once with the fix: green proves less then, so a person decides."""
+    return bool(report.get("already_red") or report.get("flaky"))
 
 
 def merge(cfg: Config, store: Store, repo: Path, inc: dict, tell, rejudge) -> None:
@@ -125,14 +156,16 @@ def merge(cfg: Config, store: Store, repo: Path, inc: dict, tell, rejudge) -> No
             g.git(repo, "rebase", "--abort", check=False)
             store.set(iid, "open", "main changed the same code; the fix is written again")
             return
-        why, unsure = rejudge(main, head)
+        why, report = rejudge(main, head)
         if why:
             store.set(iid, "open", f"main moved and the fix no longer passes: {why}", feedback=why)
             return
-        store.update(iid, fix_sha=head, base_sha=main)
-        if unsure:                                       # green proves less now, so a person decides
-            open_pr(cfg, store, repo, store.get(iid), tell)
-            return
+        store.update(iid, fix_sha=head, base_sha=main, report=json.dumps(report))
+    if store.get(iid)["status"] != "approved" or store.meta("paused") == "yes":      # you stepped in meanwhile
+        return
+    if unsure(store.get(iid)["report"]):
+        open_pr(cfg, store, repo, store.get(iid), tell)
+        return
     store.set(iid, "shipping", shipped_sha=head, shipped_base=main, shipped_at=None, recurred_at=None)
     try:
         g.net(repo, "push", "-q", "origin", f"{head}:refs/heads/{cfg.repo.branch}")
@@ -156,6 +189,7 @@ def merge(cfg: Config, store: Store, repo: Path, inc: dict, tell, rejudge) -> No
 def finish(cfg: Config, store: Store, repo: Path, inc: dict, tell) -> None:
     """Main has the fix: deploy it and start watching. Also resumes a run that died between the two."""
     iid, sha = inc["id"], inc["shipped_sha"]
+    store.set_meta(f"pushes:{iid}", "0")
     try:
         deploy(cfg, repo, sha)
     except (ShipError, g.GitError) as e:
@@ -164,8 +198,9 @@ def finish(cfg: Config, store: Store, repo: Path, inc: dict, tell) -> None:
         return
     # Whatever the old code logged while we worked is read now, so it cannot be mistaken for a recurrence.
     collect.collect(store, cfg.sources, tell)
-    store.set(iid, "watching", "merged and deployed", shipped_at=now().isoformat(), recurred_at=None)
-    tell(f"Incident {iid}: fixed and live ({sha[:10]}). {inc['report']['summary']}\n"
+    live = "live" if cfg.ship.deploy else "on main, which I take to deploy itself"
+    store.set(iid, "watching", "merged and deployed" if cfg.ship.deploy else "merged", shipped_at=now().isoformat(), recurred_at=None)
+    tell(f"Incident {iid}: fixed and {live} ({sha[:10]}). {inc['report']['summary']}\n"
          f"I am watching the log for {cfg.ship.watch_hours:g} hours and undo it if the error returns.")
 
 
@@ -177,7 +212,8 @@ def watch(cfg: Config, store: Store, repo: Path, inc: dict, tell) -> None:
         undo(cfg, store, repo, inc, tell)
     elif came_back:                                      # you merged it, so undoing it is your call as well
         store.set(iid, "needs_human", "the error came back after the fix was merged")
-        tell(f"Incident {iid}: the error came back after you merged the fix. Look at it again: {inc['message'][:200]}")
+        tell(f"Incident {iid}: the error came back after you merged the fix: {inc['message'][:200]}\n"
+             "If the fix is live, look at it again. If you deploy later than you merge, set ship.grace_s to that delay.")
     elif now() - shipped > timedelta(hours=cfg.ship.watch_hours):
         has_log = inc["source"] in {s.name for s in cfg.sources}         # one you filed by hand has none
         if not has_log or store.meta(f"active:{inc['source']}") > inc["shipped_at"]:

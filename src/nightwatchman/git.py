@@ -19,8 +19,11 @@ class GitError(Exception):
 
 
 def git(repo: Path, *args: str, text: bool = True, input: bytes | None = None, check: bool = True, timeout: int = 600):
-    p = subprocess.run(["git", *SAFE, "-C", str(repo), *args], capture_output=True, input=input, timeout=timeout,
-                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"})
+    try:
+        p = subprocess.run(["git", *SAFE, "-C", str(repo), *args], capture_output=True, input=input, timeout=timeout,
+                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"})
+    except subprocess.TimeoutExpired:
+        raise GitError(f"git {args[0]} timed out after {timeout} s") from None
     if check and p.returncode != 0:
         raise GitError(f"git {args[0]} failed: {p.stderr.decode('utf-8', 'replace').strip()[-300:]}")
     return p.stdout.decode("utf-8", "replace") if text else p.stdout
@@ -49,6 +52,9 @@ def refresh(repo: Path, url: str, branch: str) -> str:
         git(repo, "init", "-q")
         git(repo, "remote", "add", "origin", url)
     git(repo, "remote", "set-url", "origin", url)
+    # `git archive` leaves out what the project marks export-ignore, often its tests. This file overrules the project's.
+    (repo / ".git/info").mkdir(exist_ok=True)
+    (repo / ".git/info/attributes").write_text("* -export-ignore -export-subst\n")
     for op in ("rebase", "revert"):
         git(repo, op, "--abort", check=False)
     net(repo, "fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*")

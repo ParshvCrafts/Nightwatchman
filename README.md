@@ -67,13 +67,13 @@ flowchart LR
   pr --> you
 ```
 
-1. **Read.** Every few minutes it reads what is new in a log file, a systemd journal or a Docker container's output. The same
+1. **Read.** Every few minutes, and between two agent runs, it reads what is new in a log file, a systemd journal or a Docker container's output. The same
    error with other numbers in it is one incident, not a hundred.
 2. **Fix.** The worst open incident goes to the agent with the error, the lines before it and a clone of your repository.
    The agent must write a test that shows the bug, then fix it.
-3. **Check.** The commit comes out, and nothing else does. The checks below run on it.
+3. **Check.** One commit and a short report come out. The report is a claim; the checks below run on the commit.
 4. **Review.** A second agent that never saw the first one reads the change.
-5. **Pull request.** You merge or close it. After a merge it keeps reading the log, and tells you if the error returns.
+5. **Pull request.** You merge or close it. After a merge it keeps reading the log for a day, and tells you if the error returns.
 
 A refused fix goes back with the reason, three attempts at most. Then the incident waits for you with everything that
 was tried.
@@ -82,16 +82,17 @@ was tried.
 
 | Check | What it refuses |
 |---|---|
-| scope | a change outside the folders you listed, or to test settings, dependencies, CI or agent instructions; one that is too big |
-| tests | a test that was deleted, skipped or switched off |
+| scope | a change outside the folders you listed, or to test settings, dependencies, CI or agent instructions; a test outside your test folders; one that is too big |
+| tests | an existing test that was deleted, skipped or changed in any way; new tests are added next to it |
 | secrets | something in the diff that looks like a key |
 | red | a new test that already passes without the fix, so it shows nothing |
 | green | a new test that fails with the fix |
-| suite | any test that passed before and now fails. The old tests run once exactly as they are on main, so emptying or replacing one does not help |
+| suite | any test that passed before and now fails. The old tests run once exactly as they are on main |
 | review | what tests cannot see: a symptom hidden, a cause left in place, a change nobody asked for |
 
-The suite also runs on your main branch *before* an agent is started. Tests that already fail there are set aside, so no fix
-is blamed for them. If the suite cannot run at all, no agent is started and you hear about the setup.
+The suite also runs on your main branch *before* an agent is started. With pytest, tests that already
+fail there are set aside, so no fix is blamed for them; with other runners the suite has to be green. If it cannot judge
+anything, no agent is started and you hear about the setup.
 
 ### The locked room
 
@@ -110,7 +111,7 @@ something that matters.
 ```bash
 mkdir watchman && cd watchman     # outside the repository it will watch
 nightwatchman init                # writes nightwatchman.toml
-nightwatchman check               # tries every part once and says what to fix
+nightwatchman check               # tries the setup and says what to fix
 nightwatchman run --every 5       # a pass every five minutes
 ```
 
@@ -143,7 +144,7 @@ for a bug no log shows, `pause`, and `health`, which fails when the watchman its
 
 ### Without you
 
-`ship.mode = "auto"` merges, deploys, watches for the error and undoes its own commit if it comes back. It is off by default.
+`ship.mode = "auto"` merges, runs your deploy command, watches for the error and undoes its own commit if it comes back. It is off by default.
 [docs/auto-mode.md](docs/auto-mode.md) says what to have in place first.
 
 ## Status
@@ -151,7 +152,7 @@ for a bug no log shows, `pause`, and `health`, which fails when the watchman its
 Version 0.1, a young project. What has been checked:
 
 - The test suite passes on Windows 11 with Python 3.13 and in Linux containers with Python 3.11, including the sandbox
-  tests against a real Docker. Nineteen kinds of bad patch are each refused by the check that is meant to refuse them.
+  tests against a real Docker. Twenty-four kinds of bad patch are each refused by the check that is meant to refuse them.
 - From a clean clone, OpenCode with a free model found and fixed the demo's bug.
 - Real pull requests on GitHub: opened, squash-merged, noticed, and the alarm when the error came back.
 - The three kinds of log and the pytest and node runners, each against the real thing.

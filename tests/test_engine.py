@@ -1,6 +1,7 @@
 """What happens around a fix: retries, outages, merging, watching and undoing. The agent is a function here."""
 import json
 import sys
+import time
 from datetime import timedelta
 
 import pytest
@@ -461,7 +462,7 @@ def test_a_fix_that_turns_flaky_on_the_new_main_goes_to_a_person(shop, play, mon
         def flaky(cfg, tree, argv, replace=None):
             runs.append("-rfE" in argv)
             if runs[-1] and sum(runs) == 2:                # the first one is the new main itself
-                return sandbox.Result(1, "FAILED tests/test_page.py::test_flaky - x\n1 failed, 5 passed")
+                return sandbox.Result(1, "short test summary info\nFAILED tests/test_page.py::test_flaky - x\n1 failed, 5 passed")
             return real_run(cfg, tree, argv, replace)
         monkeypatch.setattr(gates, "run_tests", flaky)
         monkeypatch.setattr(ship, "merge", real)
@@ -523,3 +524,199 @@ def test_an_agents_words_carry_no_key_and_do_nothing_on_github(shop, local, monk
     assert "Ab1Ab1" not in text + title and "plain-looking" not in text + title
     assert not any(x in title for x in ("#", "@", "GH-", "://"))
     assert all("`" in ln for ln in text.split("\n") if "evil.example" in ln)
+
+
+# ---- found by the second independent review ------------------------------------------------------------------------
+def answers(shop, monkeypatch, output, code=1, took=0):
+    """The sandbox ends like this, after `took` seconds; returns the list of runs."""
+    runs, clock = [], [0.0]
+
+    def run(*a, **k):
+        runs.append(1)
+        clock[0] += took
+        return sandbox.Result(code, output)
+    monkeypatch.setattr(sandbox, "run", run)
+    monkeypatch.setattr(agent.time, "monotonic", lambda: clock[0])
+    shop.cfg.limits.agent_runs_per_day = 3
+    shop.crash()
+    for _ in range(12):
+        again(shop)
+    return runs
+
+
+def test_talk_of_rate_limits_is_not_an_outage(shop, local, monkeypatch):
+    assert len(answers(shop, monkeypatch, "ERROR upstream returned 429 Too Many Requests: rate limit\nError: reached max turns\n")) == 2
+
+
+def test_a_quota_that_ends_after_long_work_counts_as_a_run(shop, local, monkeypatch):
+    assert len(answers(shop, monkeypatch, "Claude usage limit reached\n", took=1200)) == 2
+
+
+def test_a_refusal_at_the_start_costs_nothing(shop, local, monkeypatch):
+    assert len(answers(shop, monkeypatch, "You've hit your session limit\n")) == 12 and shop.incident()["attempts"] == 0
+
+
+def test_an_answer_that_is_too_big_costs_an_attempt(shop, local, monkeypatch):
+    def run(*a, **k):
+        raise sandbox.TooBig("fix.bundle is larger than allowed")
+    monkeypatch.setattr(sandbox, "run", run)
+    shop.crash()
+    shop.w.tick()
+    assert shop.incident()["attempts"] == 1
+
+
+def moved(shop, monkeypatch, then):
+    """Main moves after the first round of checks; `then(verdict)` runs at the end of the second."""
+    real, n = gates.judge, []
+
+    def judge(*a):
+        v = real(*a)
+        n.append(1)
+        shop.push_main({"README.md": "other\n"}) if len(n) == 1 else then(v)
+        return v
+    monkeypatch.setattr(gates, "judge", judge)
+
+
+def test_a_flaky_fix_never_ships_by_itself_even_if_the_pull_request_fails_at_first(shop, play, monkeypatch):
+    auto(shop)
+    moved(shop, monkeypatch, lambda v: v.flaky.append("tests/test_page.py::test_x"))
+    real = ship.open_pr
+
+    def down(*a):
+        raise ship.ShipError("HTTP 502")
+    monkeypatch.setattr(ship, "open_pr", down)
+    shop.crash()
+    shop.w.tick()
+    monkeypatch.setattr(ship, "open_pr", real)
+    again(shop)
+    assert shop.incident()["status"] == "pr_open" and shop.read("shop/page.py") == PAGE
+    assert "passed on a second full run" in ship.body(shop.incident())
+
+
+@pytest.mark.parametrize("step_in, ends", [(lambda s: s.set(1, "ignored", "you ignored it"), "ignored"),
+                                           (lambda s: s.set_meta("paused", "yes"), "approved")])
+def test_ignore_and_pause_stop_a_merge_at_the_last_moment(shop, play, monkeypatch, step_in, ends):
+    auto(shop)
+    moved(shop, monkeypatch, lambda v: step_in(shop.w.store))
+    shop.crash()
+    shop.w.tick()
+    assert shop.incident()["status"] == ends and shop.read("shop/page.py") == PAGE
+
+
+def test_ignoring_it_during_the_first_test_run_starts_no_agent(shop, play, monkeypatch):
+    real = shop.w._baseline
+    monkeypatch.setattr(shop.w, "_baseline", lambda base: (shop.w.store.set(1, "ignored", "you ignored it"), real(base))[1])
+    shop.crash()
+    shop.w.tick()
+    assert shop.incident()["status"] == "ignored" and play.calls["fix"] == []
+
+
+def test_a_pause_during_the_review_keeps_the_fix_until_you_resume(shop, play, monkeypatch):
+    monkeypatch.setattr(agent, "review", lambda *a: (shop.w.store.set_meta("paused", "yes"), (True, []))[1])
+    shop.crash()
+    shop.w.tick()
+    assert shop.incident()["status"] == "in_review"
+    shop.w.store.set_meta("paused", "no")
+    again(shop)
+    assert shop.incident()["status"] == "pr_open" and len(play.calls["fix"]) == 1
+
+
+def test_a_hanging_lookup_of_one_fix_does_not_stop_the_rest(shop, play, monkeypatch):
+    shop.w.store.record("a", "shop", "one", "x", now())
+    shop.w.store.set(1, "pr_open", pr_url="u", fix_sha=shop.main())
+    shop.w.store.record("b", "shop", "two", "x", now())
+    real = ship.subprocess.run
+
+    def hang(args, **k):
+        if args[0] == "gh":
+            raise ship.subprocess.TimeoutExpired("gh", 120)
+        return real(args, **k)
+    monkeypatch.setattr(ship.subprocess, "run", hang)
+    shop.w.tick()
+    assert len(play.calls["fix"]) == 1 and shop.w.store.get(2)["status"] == "pr_open"
+
+
+def test_a_rebuilt_image_is_tested_again(shop, play, monkeypatch):
+    seen = []
+    monkeypatch.setattr(gates, "baseline", lambda *a: (seen.append(1), gates.Baseline(passing=3))[1])
+    shop.w._baseline(shop.main())
+    shop.w._baseline(shop.main())
+    monkeypatch.setattr(sandbox, "image_id", lambda image: "two")
+    shop.w._baseline(shop.main())
+    assert len(seen) == 2
+
+
+def test_no_long_run_starts_before_the_log_was_read_again_after_a_deploy(shop, play):
+    auto(shop)
+    shop.crash()
+    shop.w.tick()
+    shop.w.store.record("b", "shop", "two", "x", now())
+    shop.w.tick()
+    assert len(play.calls["fix"]) == 1
+    shop.w.store.update(1, shipped_at=(now() - timedelta(minutes=5)).isoformat())
+    shop.w.tick()
+    assert len(play.calls["fix"]) == 2
+
+
+def test_a_reviewer_that_is_down_does_not_hold_up_the_other_incidents(shop, play):
+    play(GOOD, review=agent.AgentDown("quota used up"))
+    shop.crash()
+    shop.w.tick()
+    shop.w.store.record("b", "shop", "two", "x", now())
+    again(shop)
+    assert [c["id"] for c in play.calls["fix"]] == [1, 2]
+
+
+def test_a_reviewer_that_crashes_does_not_throw_the_fix_away(shop, play):
+    play(GOOD, review=agent.AgentCrashed("no such model"))
+    shop.crash()
+    for _ in range(5):
+        again(shop)
+    assert shop.incident()["status"] == "needs_human" and len(play.calls["fix"]) == 1 and "patch" in shop.told[-1]
+
+
+def test_health_knows_a_long_run_from_a_stuck_one(shop):
+    s = shop.w.store
+    s.set_meta("read_ok:shop", (now() - timedelta(minutes=46)).isoformat())
+    assert "has not been read" in shop.w.problems()[0]
+    s.set_meta("busy_since", now().isoformat())
+    assert shop.w.problems() == []
+    s.set_meta("read_ok:shop", (now() - timedelta(hours=9)).isoformat())
+    s.set_meta("last_tick", (now() - timedelta(hours=9)).isoformat())
+    assert len(shop.w.problems()) == 2
+
+
+def test_a_commit_title_cannot_switch_ci_off(shop):
+    head = shop.commit({"shop/y.py": "a = 1\n"})
+    sha = agent._squash(shop.w.repo, shop.main(), head, "Fix crash [skip ci] [ci skip] www.evil.example/x for gh-1")
+    title = g.git(shop.w.repo, "show", "-s", "--format=%B", sha)
+    assert title.strip() == "Fix crash skip ci ci skip for 1"
+
+
+@pytest.mark.parametrize("command, code, says", [("echo hi", 0, "hi"), ("exit 3", 3, "")])
+def test_your_own_commands_report_back(command, code, says):
+    assert ship.shell(command, 20)[0] == code and says in ship.shell(command, 20)[1]
+
+
+def test_a_server_that_a_deploy_leaves_running_is_not_waited_for(tmp_path):
+    server = tmp_path / "server.py"
+    server.write_text(f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep({8})'])\n")
+    started = time.monotonic()
+    assert ship.shell(f'"{sys.executable}" "{server}"', 20)[0] == 0 and time.monotonic() - started < 6
+    assert ship.shell(f'"{sys.executable}" -c "import time; time.sleep(9)"', 1)[0] is None and time.monotonic() - started < 8
+
+
+def test_no_key_leaves_with_a_message(shop, monkeypatch, capsys):
+    monkeypatch.setenv("SHOP_KEY", "plain-looking-words")
+    shop.cfg.agent.env = ["SHOP_KEY"]
+    out = shop.folder / "sent.txt"
+    shop.cfg.notify.command = f'"{sys.executable}" -c "import sys; open(r\'{out}\', \'w\').write(sys.stdin.read())"'
+    type(shop.w).tell(shop.w, "it said plain-looking-words and password=hunter2")
+    assert out.read_text() == "it said [REDACTED] and password=[REDACTED]" and "hunter2" not in capsys.readouterr().out
+
+
+def test_auto_mode_without_a_deploy_command_does_not_claim_it_is_live(shop, play):
+    auto(shop, deploy="")
+    shop.crash()
+    shop.w.tick()
+    assert "on main, which I take to deploy itself" in shop.told[-1]

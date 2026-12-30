@@ -75,6 +75,7 @@ class Shop:
 def shop(tmp_path, request, monkeypatch):
     if "images" not in request.fixturenames:
         monkeypatch.setattr(sandbox, "sweep", lambda owner: None)            # the logic tests must not need Docker
+        monkeypatch.setattr(sandbox, "image_id", lambda image: "one")
     s = Shop(tmp_path)
     s.w.tick()                                    # the first look at a log only remembers where it ends
     yield s

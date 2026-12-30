@@ -121,7 +121,7 @@ PRESETS = {
         install="npm install -g --prefix /opt/agent @anthropic-ai/claude-code",
         env=["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], hosts=["api.anthropic.com"]),
     "codex": Agent(
-        preset="codex", command="codex exec --sandbox danger-full-access --model {model} -",
+        preset="codex", command="codex exec --skip-git-repo-check --sandbox danger-full-access --model {model} -",
         install="npm install -g --prefix /opt/agent @openai/codex",
         env=["CODEX_API_KEY"], hosts=["api.openai.com"]),
     # A free model without an account. Its provider may keep what it reads, so use it for code that is public anyway.
@@ -185,6 +185,7 @@ def parse(raw: dict, home: Path) -> Config:
     if tests.runner == "custom" and not (tests.suite and "{test}" in tests.one and tests.passed and tests.failed):
         raise ConfigError("tests.runner = \"custom\" needs suite, one (with {test}), passed and failed")
     _choice("agent.preset", agent.preset, (*PRESETS, "custom"))
+    named = agent.model                                    # yours: then your code goes to that model and to no other
     if agent.preset in PRESETS:
         base = PRESETS[agent.preset]
         for f in ("model", "command", "install", "env", "hosts"):
@@ -194,8 +195,10 @@ def parse(raw: dict, home: Path) -> Config:
         raise ConfigError("agent.preset = \"custom\" needs agent.command")
     if review.model and (review.command or MODEL not in agent.command):
         raise ConfigError("review.model works with a preset's own command; otherwise name the model in review.command")
-    review.command = review.command or _with_model(agent.command, review.model or REVIEW_MODELS.get(agent.preset) or agent.model)
+    review.command = review.command or _with_model(agent.command, review.model or named or REVIEW_MODELS.get(agent.preset, ""))
     agent.command = _with_model(agent.command, agent.model)
+    if review.when == "always" and made["limits"].agent_runs_per_day < 2:
+        raise ConfigError("limits.agent_runs_per_day must be at least 2: one run for the fix and one for its review")
     for h in agent.hosts:
         if not re.fullmatch(r"[a-z0-9.-]+", h):
             raise ConfigError(f"agent.hosts: {h!r} must be a plain host name")

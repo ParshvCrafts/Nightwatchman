@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import traceback
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -17,6 +16,7 @@ from pathlib import Path
 from . import agent, collect, gates, sandbox, ship
 from . import git as g
 from .config import Config
+from .redact import redact
 from .store import Store, now
 
 AGENT_PAUSE = timedelta(hours=1)
@@ -61,15 +61,14 @@ class Watchman:
 
     # ---- telling you ---------------------------------------------------------------------------------------------
     def tell(self, text: str) -> None:
+        text = redact(text)                                # it may quote output, and it leaves this machine
+        for key in self.cfg.agent.keys():
+            text = text.replace(key, "[REDACTED]")
         print(text, flush=True)
         if self.cfg.notify.command:
-            try:
-                p = subprocess.run(self.cfg.notify.command, shell=True, input=text.encode(), capture_output=True, timeout=60)
-                error = p.stderr.decode("utf-8", "replace")[-200:] if p.returncode else ""
-            except subprocess.TimeoutExpired:
-                error = "timed out"
-            if error:
-                print(f"(the notify command failed: {error})", flush=True)
+            code, output = ship.shell(self.cfg.notify.command, 60, input=text.encode())
+            if code != 0:
+                print(f"(the notify command {'timed out' if code is None else 'failed: ' + output[-200:]})", flush=True)
 
     def tell_daily(self, key: str, text: str) -> None:
         today = f"{now():%Y-%m-%d}"
@@ -81,13 +80,26 @@ class Watchman:
     def tick(self) -> None:
         with Lock(self.state / "lock"):
             collect.collect(self.store, self.cfg.sources, self.tell)
-            if self.store.meta("paused") == "yes":
+            if self._paused():
                 return
-            self._recover()
-            self._follow_up()
-            if inc := self._next():
-                self._guarded(inc, self._review if inc["status"] == "in_review" else self._work)
+            self.store.set_meta("busy_since", now().isoformat())
+            try:
+                self._recover()
+                self._follow_up()
+                if not self._settling() and (inc := self._next()):
+                    self._guarded(inc, self._review if inc["status"] == "in_review" else self._work)
+            finally:
+                self.store.set_meta("busy_since", "")
             self.store.set_meta("last_tick", now().isoformat())
+
+    def _paused(self) -> bool:
+        return self.store.meta("paused") == "yes"
+
+    def _settling(self) -> bool:
+        """Right after a deploy the log is read again before a long run starts. A line in a log file counts from the last look,
+        so one look inside the grace period, followed by an hour of work, would excuse an hour of errors."""
+        fresh = (now() - timedelta(seconds=self.cfg.ship.grace_s)).isoformat()
+        return any(i["shipped_base"] and i["shipped_at"] > fresh for i in self.store.all("watching"))
 
     def _recover(self) -> None:
         sandbox.sweep(self.cfg.agent_image)
@@ -112,7 +124,10 @@ class Watchman:
         except g.GitError as e:
             self.tell_daily("follow_up", f"I could not check on earlier fixes: {e}")
             return
-        for inc in todo:
+        for old in todo:
+            inc = self.store.get(old["id"])
+            if inc["status"] != old["status"] or self._paused():
+                continue                                   # you changed your mind while an earlier one was looked after
             try:
                 if inc["status"] == "watching":
                     ship.watch(self.cfg, self.store, self.repo, inc, self.tell)
@@ -120,8 +135,8 @@ class Watchman:
                     ship.follow_pr(self.store, self.repo, main, inc)
                 else:
                     self._merge(inc)
-            except (g.GitError, ship.ShipError, sandbox.SandboxError) as e:
-                self.store.event(inc["id"], "follow_up_failed", error=str(e)[:300])
+            except Exception as e:  # noqa: BLE001 - whatever it is, the other fixes still need watching
+                self.store.event(inc["id"], "follow_up_failed", error=f"{type(e).__name__}: {e}"[:300])
                 self.tell_daily(f"follow_up:{inc['id']}", f"Incident {inc['id']}: I could not check on its fix: {e}")
 
     def _next(self) -> dict | None:
@@ -132,19 +147,18 @@ class Watchman:
         # Counted when it starts, so that a crash of this program cannot hide a run. Known outages are taken off again.
         used = self.store.count_since("agent_started", midnight) - self.store.count_since("agent_outage", midnight)
         left = self.cfg.limits.agent_runs_per_day - used
-        waiting = [i for i in self.store.all("in_review") if (i["next_try_at"] or "") <= t]
-        if left > 0 and waiting:
-            return waiting[0]
-        if left < 2:                                      # a fix that could not be reviewed today is started tomorrow
-            return None
-        ready = [i for i in self.store.all("open") if (i["next_try_at"] or "") <= t]
-        return min(ready, key=lambda i: (self._crashes(i["id"]), -i["count"], i["first_seen"]), default=None)
+        # A fix that could not be reviewed today is started tomorrow.
+        need = {"in_review": 1, "open": 1 if self.cfg.review.when == "never" else 2}
+        ready = [i for s in need if left >= need[s] for i in self.store.all(s) if (i["next_try_at"] or "") <= t]
+        # A checked fix goes first, unless its reviewer keeps failing: that must not hold up everything else.
+        return min(ready, key=lambda i: (self._in_a_row(i["id"], "agent_crashed", "agent_outage"), i["status"] != "in_review",
+                                         -i["count"], i["first_seen"]), default=None)
 
-    def _crashes(self, iid: int) -> int:
-        """How often the agent has crashed on this incident since it last answered."""
+    def _in_a_row(self, iid: int, *names: str) -> int:
+        """How often this happened with the incident since an agent last answered."""
         n = 0
         for e in self.store.events(iid):
-            n = 0 if e["event"] == "agent_answered" else n + (e["event"] == "agent_crashed")
+            n = 0 if e["event"] == "agent_answered" else n + (e["event"] in names)
         return n
 
     # ---- one incident --------------------------------------------------------------------------------------------
@@ -158,8 +172,13 @@ class Watchman:
             self._retry(iid, str(e))
         except agent.AgentDown as e:
             self.store.event(iid, "agent_crashed" if isinstance(e, agent.AgentCrashed) else "agent_outage", error=str(e)[:300])
-            if self._crashes(iid) >= CRASHES:
+            if self._in_a_row(iid, "agent_crashed") >= CRASHES:
                 self.store.event(iid, "agent_answered", problem="crashed too often")
+                if self._still(iid, "in_review"):          # the fix is good as far as anyone knows: do not write it again
+                    self.store.set(iid, "needs_human", f"the reviewer crashed {CRASHES} times in a row: {e}")
+                    self.tell(f"Incident {iid}: a fix passed the tests, but the reviewer crashed {CRASHES} times in a row: {e}\n"
+                              f"The fix is in {self.state / 'patches' / f'{iid}.patch'}")
+                    return
                 self._retry(iid, f"the agent crashed on this {CRASHES} times in a row: {e}")
                 return
             self.store.set_meta("agent_down_until", (now() + AGENT_PAUSE).isoformat())
@@ -173,7 +192,7 @@ class Watchman:
             self._retry(iid, f"{type(e).__name__}: {e}")
 
     def _still(self, iid: int, status: str) -> bool:
-        """You may have ignored it while an agent was working."""
+        """You may have ignored it while an agent or the tests were running."""
         return self.store.get(iid)["status"] == status
 
     def _work(self, inc: dict) -> None:
@@ -183,6 +202,8 @@ class Watchman:
         if main.problem:
             self._later(iid, "the checks cannot run")
             self.tell_daily("baseline", f"I found errors but cannot test any fix, so I am not trying: {main.problem}")
+            return
+        if not self._still(iid, "open") or self._paused():
             return
         words = re.sub(r"[^a-z0-9]+", "-", inc["message"].lower()).strip("-")[:40].strip("-")
         self.store.set(iid, "working", f"attempt {attempt}", base_sha=base, branch=f"nightwatchman/{iid}-{words or 'fix'}")
@@ -244,31 +265,33 @@ class Watchman:
         self._deliver(iid)
 
     def _deliver(self, iid: int) -> None:
-        report = self.store.get(iid)["report"]
-        # In auto mode too, a person decides when a test was red on main or flaky: green proves less then.
-        if self.cfg.ship.mode == "auto" and not report["already_red"] and not report["flaky"]:
+        if not self._still(iid, "in_review") or self._paused():      # paused: it is delivered when you resume
+            return
+        if self.cfg.ship.mode == "auto" and not ship.unsure(self.store.get(iid)["report"]):
             self.store.set(iid, "approved", "passed every check")
             self._merge(self.store.get(iid))
         else:
             ship.open_pr(self.cfg, self.store, self.repo, self.store.get(iid), self.tell)
 
     def _merge(self, inc: dict) -> None:
-        def rejudge(main: str, head: str) -> tuple[str, bool]:
+        def rejudge(main: str, head: str) -> tuple[str, dict]:
             b = self._baseline(main)
-            if b.problem or b.red:
-                return b.problem or "tests on main are failing", False
+            if b.problem:                                  # not the fix's fault: it waits
+                raise ship.ShipError(f"main moved and the checks cannot run there: {b.problem}")
             v = gates.judge(self.repo, main, head, inc["report"]["test"], inc["message"], self.cfg, b)
             self.store.event(inc["id"], "checks", ok=v.ok, checks=[asdict(c) for c in v.checks], why="main moved")
-            return v.why, bool(v.flaky)
+            review = [c for c in inc["report"]["checks"] if c["name"] == "review"]
+            return v.why, {**inc["report"], "checks": [asdict(c) for c in v.checks] + review, "already_red": v.already_red, "flaky": v.flaky}
         ship.merge(self.cfg, self.store, self.repo, inc, self.tell, rejudge)
 
     def _baseline(self, base: str) -> gates.Baseline:
-        """The suite on main, once per commit. A setup that cannot run is not remembered: you may be fixing it."""
-        key = f"{base}|{self.cfg.tests}"
+        """The suite on main, once per commit and image. A setup that cannot run is not remembered: you may be fixing it."""
+        key = f"{base}|{self.cfg.tests}|{sandbox.image_id(self.cfg.tests.image)}"
         cached = json.loads(self.store.meta("baseline", "{}"))
         if cached.get("key") == key:
             return gates.Baseline(red=cached["red"], passing=cached["passing"])
         b = gates.baseline(self.repo, base, self.cfg)
+        self.store.set_meta("cannot_test", b.problem[:300])
         if not b.problem:
             self.store.set_meta("baseline", json.dumps({"key": key, "red": b.red, "passing": b.passing}))
         return b
@@ -305,10 +328,21 @@ class Watchman:
     def problems(self) -> list[str]:
         """What `status` warns about and `health` fails on."""
         out = []
-        for name in collect.blind(self.store, self.cfg.sources, timedelta(minutes=30)):
-            out.append(f"the log \"{name}\" has not been read in the last 30 minutes")
+        # The log is read at the start of a pass, and a pass may be an agent working for a while. Not for ever, though.
+        busy = self.store.meta("busy_since")
+        for name in collect.blind(self.store, self.cfg.sources, self.longest() if busy else timedelta(minutes=30)):
+            out.append(f"the log \"{name}\" has not been read for a while")
+        if problem := self.store.meta("cannot_test"):
+            out.append(f"no fix can be tested: {problem}")
         if self.store.meta("paused") == "yes":
             out.append("paused (nightwatchman resume)")
         if (until := self.store.meta("agent_down_until")) > now().isoformat():
             out.append(f"the agent was not available; next try {datetime.fromisoformat(until):%H:%M} UTC")
+        if self.store.meta("last_tick") < (now() - max(timedelta(hours=2), self.longest() if busy else timedelta())).isoformat():
+            out.append("no pass has been completed for hours")
         return out
+
+    def longest(self) -> timedelta:
+        """How long one pass may take when the agent, the reviewer and every test run use all of their time."""
+        c = self.cfg
+        return timedelta(minutes=30, seconds=c.agent.timeout_s + c.review.timeout_s + 8 * c.tests.timeout_s)

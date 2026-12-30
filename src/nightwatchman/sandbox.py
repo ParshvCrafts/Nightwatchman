@@ -35,6 +35,10 @@ class SandboxError(Exception):
     """Docker itself failed. Never the fault of the code being tested."""
 
 
+class TooBig(Exception):
+    """What came out is larger than allowed. The work of the code inside, so its fault."""
+
+
 @dataclass
 class Result:
     code: int
@@ -124,7 +128,7 @@ def run(image: str, argv: list[str], files: Bundle, *, timeout: int, hosts: list
         created.append(("rm", "-f", "-v", name))
         docker("create", "--name", name, "--label", f"{LABEL}={owner}", "--network", network, "--user", f"{UID}:{UID}",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "512", "--memory", "3g",
-               "--memory-swap", "3g", "--cpus", "2", "--ulimit", "core=0", "--ulimit", "fsize=500000000", "--init",
+               "--memory-swap", "3g", "--cpus", str(min(2, os.cpu_count() or 1)), "--ulimit", "core=0", "--ulimit", "fsize=500000000", "--init",
                "--log-driver", "none", "--workdir", cwd, "--env", "HOME=/work/home", "--env", "LANG=C.UTF-8",
                "--env", "PYTHONDONTWRITEBYTECODE=1", *extra, "--entrypoint", argv[0], image, *argv[1:])
         files.send(name)
@@ -209,7 +213,7 @@ def _read_out(name: str, file: str) -> bytes | None:
             if m is None or not m.isreg():
                 return None
             if m.size > OUT_LIMIT:
-                raise SandboxError(f"{file} is larger than allowed")
+                raise TooBig(f"{file} is larger than allowed")
             return tar.extractfile(m).read()
     except tarfile.TarError:
         return None                                         # no such file
@@ -218,6 +222,11 @@ def _read_out(name: str, file: str) -> bytes | None:
         p.kill()
         p.stdout.close()
         p.wait(30)
+
+
+def image_id(image: str) -> str:
+    """Changes when the image is built again. Empty when it cannot be looked up."""
+    return docker("image", "inspect", "--format", "{{.Id}}", image, check=False).decode().strip()
 
 
 def sweep(owner: str) -> None:

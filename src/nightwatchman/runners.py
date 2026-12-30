@@ -19,6 +19,11 @@ class Runner:
     kind: str
     one_template: list[str]
 
+    def failed_tests(self, output: str) -> set[str]:
+        """Their names, from the summary at the end only: above it stands whatever the program logged."""
+        _, summary, names = output.rpartition("short test summary info")
+        return set(self.failures.findall(names)) if self.failures and summary else set()
+
     def one(self, test_id: str) -> list[str] | None:
         """The command for a single test, or None when the id is not one we can run."""
         test_id = test_id.strip()
@@ -38,7 +43,7 @@ def runner(t: Tests) -> Runner:
     if t.runner == "pytest":
         base = ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
         return Runner([*base, "-rfE"], re.compile(r"\b([1-9]\d*) passed\b"), re.compile(r"\b[1-9]\d* failed\b"),
-                      re.compile(r"^(?:FAILED|ERROR) (.+?)(?: - .*)?$", re.M), "pytest", [*base, "{test}"])
+                      re.compile(r"^(?:FAILED|ERROR) ([^\[\n]+?(?:\[.*?\])?)(?: - .*)?$", re.M), "pytest", [*base, "{test}"])
     if t.runner == "node":
         return Runner(["node", "--test"], re.compile(r"^(?:#|ℹ) pass ([1-9]\d*)", re.M),
                       re.compile(r"^(?:#|ℹ) fail [1-9]\d*", re.M), None, "node", [])

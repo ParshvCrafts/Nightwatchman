@@ -11,6 +11,7 @@ All of it runs outside the sandbox, on the trusted clone. Only the project's own
 """
 from __future__ import annotations
 
+import ast
 import re
 import shutil
 import subprocess
@@ -24,18 +25,23 @@ from .redact import clean, has_key, redact
 from .runners import runner
 
 PROTECTED_NAMES = {
-    "conftest.py", "setup.py", "noxfile.py", "package.json",
-    "package-lock.json", "makefile", "dockerfile", "gemini.md",
+    "conftest.py", "setup.py", "noxfile.py", "makefile", "gemini.md",
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "bun.lockb", "pipfile", "go.mod", "go.sum",
+    "gemfile", "composer.json", "environment.yml", "environment.yaml", "pom.xml", "build.gradle", "build.gradle.kts",
+    "azure-pipelines.yml", "buildspec.yml", "cloudbuild.yaml",
     "sitecustomize.py", "usercustomize.py", "opencode.json", "opencode.jsonc"}
-PROTECTED_STARTS = (".", "requirements", "docker-compose", "compose.", "jest.config", "vitest.config", "claude.", "agents.")
-PROTECTED_ENDS = (".ini", ".cfg", ".toml", ".pth")
+PROTECTED_STARTS = (".", "requirements", "constraints", "dockerfile", "jenkinsfile", "docker-compose", "compose.", "jest.config", "vitest.config", "claude.", "agents.")
+PROTECTED_ENDS = (".ini", ".cfg", ".toml", ".pth", ".lock", ".dockerfile")
 PROTECTED_FOLDERS = {".git", ".github", ".gitlab", ".claude", ".codex", ".husky", ".githooks", ".vscode", "node_modules"}
 WEAKENING = re.compile(
     r"pytest\.mark\.(?:skip|xfail)|pytest\.(?:skip|xfail|importorskip)\(|unittest\.(?:skip|expectedFailure)|skipTest\("
     r"|gitleaks:allow|\b(?:it|test|describe)\.(?:skip|only|todo)\b|\bx(?:it|describe)\(|\{\s*(?:skip|todo|only)\s*:")
 TEST_DEF = re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)|^\s*(?:it|test|describe)\s*\(\s*['\"`]([^'\"`]+)")
+LOOKS_LIKE_TEST = re.compile(r"(?:^|/)(?:test_[^/]*|[^/]+_test)\.py$|(?:^|/)(?:test|test-[^/]*|[^/]+[._-]test)\.[cm]?[jt]s$|(?:^|/)test/[^/].*\.[cm]?[jt]s$")
+IMPORTS = re.compile(r"\s*(?:import\b|from\b|\}\s*from\b|(?:const|let|var)\b.*\brequire\()")
 HIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]")     # makes a line read differently from what runs
 IMPORT_ERRORS = ("ImportError", "ModuleNotFoundError")
+NODE_IMPORT = re.compile(r"ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|does not provide an export named|^\s*SyntaxError:", re.M)
 
 
 @dataclass
@@ -113,11 +119,14 @@ def examine(repo: Path, base: str, head: str, cfg: Config) -> Change:
         problems.append(f"it is too big: {len(files)} files and {lines} lines (limit {cfg.limits.files} and {cfg.limits.lines})")
         return Change(files, lines, [], problems, [])      # do not even load a huge diff
 
+    if cfg.tests.runner != "custom" and (stray := [p for p in files if LOOKS_LIKE_TEST.search(p) and not is_test(p, cfg)]):
+        problems.append(f"it touches a test outside tests.paths, where it would run unnoticed: {', '.join(stray[:5])}")
+
     added, gone, kept = [], [], set()
     for _, status, path in entries:
         if status == "D" and is_test(path, cfg):
             tests.append(f"it deletes {path}")
-        in_hunk = False
+        in_hunk, was, new = False, [], set()
         for ln in g.git(repo, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "-U0", base, head, "--", path).split("\n"):
             if ln.startswith("@@"):
                 in_hunk = True
@@ -126,10 +135,19 @@ def examine(repo: Path, base: str, head: str, cfg: Config) -> Change:
                 name = (path, m.group(1) or m.group(2)) if m else None
                 if ln[0] == "+":
                     added.append(ln[1:])
+                    new.add(ln[1:].strip())
                     if name:
                         kept.add(name)
-                elif name:
-                    gone.append(name)
+                else:
+                    was.append(ln[1:].strip())
+                    if name:
+                        gone.append(name)
+        if status == "M" and is_test(path, cfg):
+            # The old tests must pass as they are, so a good fix has no reason to change one. Imports may grow.
+            if changed := [ln for ln in was if ln and ln not in new and not IMPORTS.match(ln)]:
+                tests.append(f"it changes a line that was there in {path}, add new tests instead: {changed[0][:80]}")
+            elif path.endswith(".py") and (other := _touched(g.show(repo, base, path), g.show(repo, head, path))):
+                tests.append(f"it changes the existing test {path}::{other}")
     if lost := [f"{p}::{n}" for p, n in gone if (p, n) not in kept]:
         tests.append(f"it removes {', '.join(lost[:5])}")
     if weak := [ln.strip()[:80] for ln in added if WEAKENING.search(ln)]:
@@ -137,6 +155,25 @@ def examine(repo: Path, base: str, head: str, cfg: Config) -> Change:
     if any(HIDDEN.search(ln.removesuffix("\r")) for ln in added):
         problems.append("it adds an invisible control character")
     return Change(files, lines, added, problems, tests)
+
+
+def _touched(before: bytes, after: bytes) -> str:
+    """The first test function that is not exactly as it was: something was put into it, above it, or over it."""
+    def tests(source: bytes) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        def walk(node, where):
+            for n in getattr(node, "body", []):
+                if isinstance(n, ast.ClassDef):
+                    walk(n, f"{where}{n.name}::")
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test"):
+                    found.setdefault(where + n.name, []).append(ast.dump(n))
+        walk(ast.parse(source), "")
+        return found
+    try:
+        old, new = tests(before), tests(after)
+    except (SyntaxError, ValueError, RecursionError):
+        return ""                                          # then it does not run either, and the next checks say so
+    return next((name for name, code in old.items() if new.get(name) != code), "")
 
 
 def find_secrets(repo: Path, base: str, head: str, added: list[str], own: list[str]) -> str:
@@ -148,6 +185,8 @@ def find_secrets(repo: Path, base: str, head: str, added: list[str], own: list[s
     if shutil.which("gitleaks"):
         p = subprocess.run(["gitleaks", "git", "--no-banner", "--redact", f"--log-opts={base}..{head}", str(repo)],
                            capture_output=True, timeout=300)
+        if b"unknown command" in p.stderr:
+            raise sandbox.SandboxError("this gitleaks is too old: it needs version 8.19 or newer")
         if p.returncode != 0:
             return "gitleaks found a possible secret, or could not run"
     return ""
@@ -186,7 +225,9 @@ def baseline(repo: Path, base: str, cfg: Config) -> Baseline:
     passing = how_many(r.passed, res.output)
     if res.code == 0:
         return Baseline(passing=passing)
-    red = sorted(set(r.failures.findall(res.output))) if r.failures else []
+    # Twice: a test that merely fails now and then is not "already red", and a fix that breaks it for good is still caught.
+    red = r.failed_tests(res.output)
+    red = sorted(red & r.failed_tests(run_tests(cfg, g.archive(repo, base), r.suite).output)) if red else []
     if not red:
         return Baseline(f"the suite fails on main and does not say which tests (exit {res.code}): {tail(res.output)}")
     return Baseline(red=red, passing=passing)
@@ -218,6 +259,8 @@ def judge(repo: Path, base: str, head: str, test_id: str, message: str, cfg: Con
     # Red: today's code with only the new test files added.
     res = run_tests(cfg, g.archive(repo, base), one, new_tests)
     imports = [e for e in IMPORT_ERRORS if re.search(rf"^E\s+{e}\b", res.output, re.M) and e not in message]
+    if r.kind == "node" and (m := NODE_IMPORT.search(res.output)) and m[0].strip() not in message:
+        imports.append(m[0])
     if res.code == 0:
         v.add("red", False, "the new test passes without the fix, so it does not show the bug")
         return v
@@ -237,32 +280,32 @@ def judge(repo: Path, base: str, head: str, test_id: str, message: str, cfg: Con
     problem = _suite(cfg, head_tree, r, v, {p: g.show(repo, base, p) for p in test_files})
     if problem:
         problem = f"with the tests as they are on main: {problem}"
-    problem = problem or _suite(cfg, head_tree, r, v)
+    problem = problem or _suite(cfg, head_tree, r, v, more=1)      # the new test must come on top of the old ones
     v.add("suite", not problem, problem or "everything that passed before still passes")
     return v
 
 
-def _suite(cfg: Config, tree: bytes, r, v: Verdict, replace: dict[str, bytes | None] | None = None) -> str:
+def _suite(cfg: Config, tree: bytes, r, v: Verdict, replace: dict[str, bytes | None] | None = None, more: int = 0) -> str:
     res = run_tests(cfg, tree, r.suite, replace)
     if res.timed_out:
         return f"the suite did not finish in {cfg.tests.timeout_s} s"
     if res.code == 0 and not r.passed.search(res.output):
         return "the suite is green but no test ran"
-    if (now := how_many(r.passed, res.output)) < v.passing and res.code == 0:
-        return f"fewer tests ran than on main ({now} passed, {v.passing} before)"
+    if v.passing and (now := how_many(r.passed, res.output)) < v.passing + more and res.code == 0:
+        return f"fewer tests ran than expected ({now} passed, {v.passing} on main{', and the new one' if more else ''})"
     if res.code == 0:
         return ""
     if not r.failures:
         return f"the suite fails with the fix (exit {res.code}): {tail(res.output)}"
-    new = set(r.failures.findall(res.output)) - set(v.already_red)
+    new = r.failed_tests(res.output) - set(v.already_red)
     if not new:
-        if r.passed.search(res.output) and v.already_red and r.failures.search(res.output):
+        if r.passed.search(res.output) and v.already_red and r.failed_tests(res.output):
             return ""
         return f"the suite broke without naming a test (exit {res.code}): {tail(res.output)}"
     # Once more, the whole suite: a fix that breaks shared state fails only in a full run, a flaky test fails once.
     again = run_tests(cfg, tree, r.suite, replace)
-    still = set(r.failures.findall(again.output)) - set(v.already_red)
-    if again.timed_out or still or (again.code != 0 and not r.failures.search(again.output)):
+    still = r.failed_tests(again.output) - set(v.already_red)
+    if again.timed_out or still or (again.code != 0 and not r.failed_tests(again.output)):
         return f"tests that pass on main fail with the fix: {', '.join(sorted(still or new)[:8])}"
     v.flaky = sorted({*v.flaky, *new})
     return ""

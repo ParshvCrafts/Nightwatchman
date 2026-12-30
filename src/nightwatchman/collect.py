@@ -18,6 +18,7 @@ from .redact import clean, redact
 from .store import Store, now
 
 MAX_READ = 20_000_000                    # bytes per tick and file; the rest waits for the next tick
+MAX_LINE = 4_000                         # characters kept of one line
 CONTEXT = 40                             # lines kept before an error, as evidence
 TRACEBACK = "Traceback (most recent call last):"
 CHAIN = ("During handling of the above exception", "The above exception was the direct cause")
@@ -72,19 +73,20 @@ def find_events(lines: list[Line], source: Source, start: int = 0) -> tuple[list
     i = start
     while i < len(lines):
         text = lines[i].text
-        if TRACEBACK in text:
-            end, message = _traceback(lines, i)
-            if not message and end == len(lines):
-                return out, len(lines) - i
-            if message and not any(rx.search(message) for rx in ignore):
+        block = _bare(lines, i) if TRACEBACK in text else []
+        end, message = _traceback(block) if block else (0, "")
+        if block and not message and end == len(block) and i + end == len(lines):
+            return out, len(lines) - i
+        if message:                                        # without one, the line only quotes the words
+            if not any(rx.search(message) for rx in ignore):
                 # "ERROR job failed" directly above its own traceback is one failure, not two.
                 if out and i and not out[-1].where and out[-1].message == lines[i - 1].text.strip():
                     out.pop()
-                frames = [m for ln in lines[i:end] if (m := FRAME.match(ln.text))]
+                frames = [m for ln in block[:end] if (m := FRAME.match(ln.text))]
                 file = frames[-1][1].replace("\\", "/").rsplit("/", 1)[-1] if frames else ""
                 where = f"{file}:{frames[-1][2]}" if frames else ""
-                out.append(Event(message, evidence(i, end), lines[i].at, where))
-            i = end
+                out.append(Event(message, evidence(i, i + end), lines[i].at, where))
+            i += end
             continue
         if any(rx.search(text) for rx in errors) and not any(rx.search(text) for rx in ignore):
             out.append(Event(text.strip(), evidence(i, i + 1), lines[i].at))
@@ -92,9 +94,21 @@ def find_events(lines: list[Line], source: Source, start: int = 0) -> tuple[list
     return out, 0
 
 
-def _traceback(lines: list[Line], start: int) -> tuple[int, str]:
-    """(index after the traceback, its last exception line). The message is empty if no exception line was found."""
-    message, expecting, i, end = "", True, start + 1, start + 1
+def _bare(lines: list[Line], start: int) -> list[Line]:
+    """The lines from `start` on, without the prefix a logger put before each line of the traceback. Without a common
+    prefix, or after "ERROR job failed: Traceback ...", they stay as they are."""
+    prefix = lines[start].text.partition(TRACEBACK)[0]
+    if not prefix.strip() or start + 1 == len(lines) or not lines[start + 1].text.startswith(prefix):
+        return lines[start:]
+    end = start
+    while end < len(lines) and lines[end].text.startswith(prefix):
+        end += 1
+    return [Line(ln.text[len(prefix):], ln.at) for ln in lines[start:end]]
+
+
+def _traceback(lines: list[Line]) -> tuple[int, str]:
+    """(index after the traceback that starts the lines, its last exception line). The message is empty if there is none."""
+    message, expecting, i, end = "", True, 1, 1
     while i < len(lines):
         text = lines[i].text
         if text.startswith((" ", "\t")) or not text.strip() or text.startswith(CHAIN):
@@ -121,10 +135,24 @@ def read_file(source: Source, cursor: str) -> tuple[list[Line], str]:
         pos = 0 if rotated else c["pos"]
         f.seek(pos)
         data = f.read(MAX_READ)
+    rest = _rest_of(path, c) if rotated else b""
     end = data.rfind(b"\n") + 1                            # a half-written last line waits for the next tick
     if not end and len(data) == MAX_READ:                  # one endless line must not block the log for ever
         end = len(data)
-    return split(data[:end].decode("utf-8", "replace")), json.dumps({"id": st.st_ino, "pos": pos + end})
+    return split((rest + data[:end]).decode("utf-8", "replace")), json.dumps({"id": st.st_ino, "pos": pos + end})
+
+
+def _rest_of(path: Path, c: dict) -> bytes:
+    """What was written between the last look and the rotation, if the old file is now called shop.log.1."""
+    try:
+        with open(f"{path}.1", "rb") as f:
+            if os.fstat(f.fileno()).st_ino != c["id"]:
+                return b""
+            f.seek(c["pos"])
+            data = f.read(MAX_READ)
+            return data if not data or data.endswith(b"\n") else data + b"\n"
+    except OSError:
+        return b""
 
 
 def split(text: str) -> list[Line]:
@@ -134,12 +162,14 @@ def split(text: str) -> list[Line]:
 
 
 def read_journal(source: Source, cursor: str, run=subprocess.run) -> tuple[list[Line], str]:
-    where = ["--after-cursor", cursor] if cursor else ["-n", "1"]
+    where = ["-n", "1"]
+    if cursor:
+        where = ["--since", cursor] if cursor.startswith("@") else ["--after-cursor", cursor]
     p = run(["journalctl", "-u", source.unit, "-o", "json", "--no-pager", "-q", *where],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     if p.returncode != 0:
         raise RuntimeError(f"journalctl failed: {p.stderr.strip()[-300:]}")
-    lines, last = [], cursor
+    lines, last = [], cursor or f"@{int(now().timestamp())}"         # an empty journal: from now on, everything counts
     for raw in p.stdout.split("\n"):
         try:
             entry = json.loads(raw)
@@ -187,7 +217,7 @@ def collect(store: Store, sources: list[Source], tell) -> int:
             # the last words of the old version, read minutes after a deploy, do not count against the new one.
             looked = store.meta(f"read_ok:{s.name}")
             since = datetime.fromisoformat(looked) if s.type == "file" and looked else None
-            lines = [Line(clean(ln.text), since or ln.at) for ln in lines]
+            lines = [Line(clean(ln.text[:MAX_LINE]), since or ln.at) for ln in lines]
             before = json.loads(store.meta(f"context:{s.name}", '{"lines": [], "unfinished": 0}'))
             old = [Line(t, since or now()) for t in before["lines"]]
             every = old + lines

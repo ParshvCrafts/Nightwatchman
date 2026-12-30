@@ -22,7 +22,7 @@ is pushed, and you are told its name.
 |---|---|---|
 | `image` | required | a Docker image, based on Debian or Ubuntu, that can run your tests without a network |
 | `runner` | `"pytest"` | `pytest`, `node` (the built-in `node --test`) or `custom` |
-| `paths` | `["tests/"]` | where tests live |
+| `paths` | `["tests/"]` | where tests live. A fix may not touch a test anywhere else |
 | `timeout_s` | `1200` | for one run |
 
 The image holds dependencies, not your code; the code is copied in for each run to `/work/repo`. For a Python project this is often enough:
@@ -55,8 +55,8 @@ can tell which tests fail, so with the others the suite has to be green on main.
 | Setting | |
 |---|---|
 | `type` | `file` (default) with `path`, `journal` with `unit`, or `docker` with `container` |
-| `name` | shown in reports; the default is the file, unit or container name |
-| `errors` | patterns that make a line an error, default `['\b(ERROR|CRITICAL|FATAL)\b']`. Python tracebacks are always found |
+| `name` | shown in reports; the default is the container, or the file or unit without its ending |
+| `errors` | patterns that make a line an error, default `['\b(ERROR|CRITICAL|FATAL)\b']`. Python tracebacks are found too, plain or with the same prefix on every line |
 | `ignore` | patterns that never count |
 
 A file does not say when a line was written, so its lines count from the moment of the last look. Reading starts at the end of the log: errors from before the first run are history.
@@ -66,22 +66,24 @@ A file does not say when a line was written, so its lines count from the moment 
 `agent.preset`, `model`, `command`, `install`, `env` and `hosts` are described in [agents.md](agents.md). `agent.timeout_s` is 2700.
 
 `review.when` is `"always"` or `"never"`, which works for pull requests only and is noted in them.
-`review.timeout_s` is 1200. The reviewer is the same agent as the writer, in a fresh container, unless you set `review.model`
-(presets) or `review.command`. A different model catches different mistakes.
+`review.timeout_s` is 1200. The reviewer is the same agent and model as the writer, in a fresh container, unless you set
+`review.model` (presets) or `review.command`. A different model catches different mistakes. Only the `opencode` preset without
+a model of yours uses two by itself.
 
 ## `[limits]`
 
 | Setting | Default | |
 |---|---|---|
-| `agent_runs_per_day` | `10` | fixes and reviews together, for all incidents, counted when they start. This is your cost limit |
-| `attempts` | `3` | per incident, then it waits for you |
+| `agent_runs_per_day` | `10` | fixes and reviews together, for all incidents, counted when they start. A run that the provider refuses at once is not counted. At least 2 with a review |
+| `attempts` | `3` | per incident, then it waits for you. Three crashes in a row count as one |
 | `retry_after_min` | `30` | |
 | `files`, `lines` | `15`, `800` | the largest change that is accepted |
 
 ## `[ship]`
 
 `mode`, `deploy`, `deploy_timeout_s` (900), `watch_hours` (24) and `grace_s` (180, errors this soon after a deploy are the
-restart). See [auto-mode.md](auto-mode.md). `watch_hours` also counts after you merge a pull request.
+restart). See [auto-mode.md](auto-mode.md). `watch_hours` and `grace_s` also count from the
+moment you merge a pull request, so set `grace_s` to more than the time from your merge to your deploy.
 
 ## `[notify]`
 

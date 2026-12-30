@@ -1,10 +1,12 @@
 import json
+import subprocess
+import time
 from datetime import timedelta
 
 import pytest
 
 from nightwatchman import collect
-from nightwatchman.collect import Line, find_events, fingerprint, split
+from nightwatchman.collect import TRACEBACK, Line, find_events, fingerprint, split
 from nightwatchman.config import Source
 from nightwatchman.redact import redact
 from nightwatchman.store import MAX_REOPENS, Store, now
@@ -156,3 +158,49 @@ def test_a_private_key_stays_masked_when_the_error_comes_later(store, log):
         feed(store, log, "", *parts, "ERROR could not load key\n")
         evidence = store.all()[-1]["evidence"]
         assert "ERROR could not load key" in evidence and not any(k in evidence for k in key)
+
+
+# ---- found by the second independent review ------------------------------------------------------------------------
+@pytest.mark.parametrize("line", ["a" * 200_000, "eyJ-" * 50_000, "token" * 40_000, "a." * 100_000, "x://" * 50_000, "cookie " * 30_000])
+def test_no_line_a_stranger_writes_takes_long(line):
+    started = time.perf_counter()
+    redact("GET /" + line)
+    assert time.perf_counter() - started < 2
+
+
+def test_a_line_that_only_quotes_a_traceback_is_still_an_error():
+    for end in ("'", ""):
+        events, _ = find_events(split(f"ERROR payment failed for ua='{TRACEBACK}{end}\nINFO ok\n"), Source(name="s", path="x"))
+        assert [e.message[:20] for e in events] == ["ERROR payment failed"]
+
+
+def test_a_traceback_with_a_prefix_on_every_line_is_found():
+    text = f"INFO a\nt1 app {TRACEBACK}\nt1 app   File \"a.py\", line 1, in f\nt1 app ValueError: x\nINFO b\n"
+    events, _ = find_events(split(text), Source(name="s", path="x"))
+    assert [(e.message, e.where) for e in events] == [("ValueError: x", "a.py:f")]
+
+
+def test_the_last_lines_before_a_rotation_are_read(store, log):
+    s = [Source(name="s", path=str(log))]
+    log.write_bytes(b"INFO a\n")
+    collect.collect(store, s, print)
+    with open(log, "ab") as f:
+        f.write(b"ERROR just before midnight\n")
+    log.rename(f"{log}.1")
+    log.write_bytes(b"ERROR just after midnight\n")
+    collect.collect(store, s, print)
+    assert [i["message"] for i in store.all()] == ["ERROR just before midnight", "ERROR just after midnight"]
+
+
+def test_the_first_words_of_a_silent_unit_count():
+    said = []
+
+    def run(args, **k):
+        said.append(args)
+        out = json.dumps({"MESSAGE": "ERROR first", "__REALTIME_TIMESTAMP": "1", "__CURSOR": "c"}) if len(said) > 1 else ""
+        return subprocess.CompletedProcess(args, 0, out, "")
+    lines, cursor = collect.read_journal(Source(name="s", unit="u"), "", run)
+    assert lines == [] and cursor.startswith("@")
+    since = cursor
+    lines, cursor = collect.read_journal(Source(name="s", unit="u"), cursor, run)
+    assert [ln.text for ln in lines] == ["ERROR first"] and f"--since {since}" in " ".join(said[1]) and cursor == "c"

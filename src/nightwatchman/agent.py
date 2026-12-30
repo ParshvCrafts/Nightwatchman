@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,9 +18,10 @@ from . import sandbox
 from .config import Config
 from .redact import clean, redact
 
-NO_QUOTA = re.compile(r"(?i)(?:usage|rate|session|weekly|spend\w*) limit|quota exceeded|exceeded your\b.{0,30}quota|"
-                      r"credit balance is too low|too many requests")
-FINAL = re.compile(r"(?i)\berror|reached|exceeded|hit your|too low|too many")
+# How providers say that nothing more will come today. A plain "rate limit" is not here: a log or a test may well say that.
+NO_QUOTA = re.compile(r"(?i)\b(?:usage|session|weekly|monthly|spend\w*) limit (?:was |has been )?(?:reached|exceeded)|"
+                      r"\bhit your\b.{0,30}\blimit|\bexceeded your\b.{0,30}\bquota|credit balance is too low")
+REFUSED_WITHIN_S = 600                   # later than this it did work first, and that costs
 STATUSES = ("fixed", "not_a_bug", "needs_human", "cannot_fix")
 REF = "refs/nightwatchman/incoming"
 
@@ -52,7 +54,7 @@ Rules. Code outside this sandbox checks them, and a fix that breaks one is throw
 - Write a regression test first, under {tests}. It must FAIL on the code as it is now, because of this bug, and pass
   with your fix. Test through functions that already exist, so that it fails as a test and not as an import error.
 - Fix the cause, not the symptom. Hiding the error or catching everything is not a fix.
-- Do not delete, skip or weaken a test. At most {files} files and {lines} changed lines. Smaller is better.
+- Do not delete, skip or change an existing test; add new ones.  At most {files} files and {lines} changed lines. Smaller is better.
 - Run the full test suite before you finish: {suite}
 - Commit your work on the current branch.
 
@@ -145,8 +147,8 @@ def _squash(repo: Path, base: str, head: str, summary: str) -> str:
     """One commit with our own message and author. The agent's commit texts and in-between states stay behind."""
     if not g.ok(repo, "merge-base", "--is-ancestor", base, head):
         raise BadAnswer("its commit does not build on the code it was given")
-    # On the main branch a commit title can close issues, mention people and link anywhere.
-    title = re.sub(r"\S+://\S+|[@#]|\bGH-(?=\d)|[^\x20-\x7e]", " ", summary)
+    # On the main branch a commit title can close issues, mention people, link anywhere and, with [skip ci], switch your CI off.
+    title = re.sub(r"(?i)\S+://\S+|\bwww\.\S+|[@#\[\]]|\bGH-(?=\d)|\*\*\*NO_CI\*\*\*|[^\x20-\x7e]", " ", summary)
     title = " ".join(title.split())[:100] or "Fix an error found in the logs"
     commit = g.git(repo, "commit-tree", f"{head}^{{tree}}", "-p", base, "-m", title).strip()
     g.git(repo, "update-ref", f"refs/nightwatchman/{commit}", commit)      # nothing else points to it yet
@@ -170,28 +172,32 @@ def review(cfg: Config, repo: Path, inc: dict, base: str, head: str) -> tuple[bo
 def _run(cfg: Config, files: sandbox.Bundle, script: str, timeout: int, answer: str) -> sandbox.Result:
     if cfg.agent.env and not any(os.environ.get(k) for k in cfg.agent.env):
         raise AgentDown(f"no key: set {' or '.join(cfg.agent.env)}")
-    res = sandbox.run(cfg.agent_image, ["sh", "-c", script], files, timeout=timeout, hosts=cfg.agent.hosts,
-                      secrets=cfg.agent.env, cwd="/work", collect=(answer, "fix.bundle"), owner=cfg.agent_image,
-                      hopeless=_refused)
+    started = time.monotonic()
+    try:
+        res = sandbox.run(cfg.agent_image, ["sh", "-c", script], files, timeout=timeout, hosts=cfg.agent.hosts,
+                          secrets=cfg.agent.env, cwd="/work", collect=(answer, "fix.bundle"), owner=cfg.agent_image,
+                          hopeless=_refused)
+    except sandbox.TooBig as e:
+        raise BadAnswer(str(e)) from None
     if answer in res.files:
         return res
     output = clean(res.output).strip()
-    said = redact(output[-400:])
+    said = _said(cfg, output[-400:])
+    if m := NO_QUOTA.search("\n".join(output.split("\n")[-5:])):
+        # Only a refusal at the start is an outage that cost nothing. The other kind is counted like any run.
+        raise (AgentDown if time.monotonic() - started < REFUSED_WITHIN_S else AgentCrashed)(f"it stopped with \"{m[0]}\"")
     if res.timed_out:
-        if m := NO_QUOTA.search(output[-20_000:]):
-            raise AgentDown(f"it stopped answering after \"{m[0]}\"")
         raise BadAnswer(f"no answer within {timeout} s")
     if "[the container ran out of memory]" in output:
         raise BadAnswer("it ran out of memory")
     if res.code != 0:
-        raise (AgentDown if NO_QUOTA.search(output[-20_000:]) else AgentCrashed)(f"the agent's command failed (exit {res.code}): {said}")
+        raise AgentCrashed(f"the agent's command failed (exit {res.code}): {said}")
     raise BadAnswer(f"it finished without writing {answer}: {said}")
 
 
 def _refused(output: str) -> bool:
     """The last thing it said is that its quota is used up. Some agents then wait for ever instead of stopping."""
-    last = clean(output).strip().rsplit("\n", 1)[-1]
-    return bool(NO_QUOTA.search(last) and FINAL.search(last))
+    return bool(NO_QUOTA.search(clean(output).strip().rsplit("\n", 1)[-1]))
 
 
 def _said(cfg: Config, value) -> str:
