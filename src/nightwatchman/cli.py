@@ -71,6 +71,7 @@ def cmd_check(args) -> int:
         b = gates.baseline(w.repo, g.git(w.repo, "rev-parse", "HEAD").strip(), cfg)
         if b.problem:
             raise RuntimeError(b.problem)
+        w.store.set_meta("cannot_test", "")
         return f"{b.passing or 'some'} pass on {cfg.repo.branch}" + (f", {len(b.red)} already fail" if b.red else "")
 
     def key():

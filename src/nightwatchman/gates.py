@@ -25,23 +25,26 @@ from .redact import clean, has_key, redact
 from .runners import runner
 
 PROTECTED_NAMES = {
-    "conftest.py", "setup.py", "noxfile.py", "makefile", "gemini.md",
+    "conftest.py", "setup.py", "noxfile.py", "makefile",
     "package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "bun.lockb", "pipfile", "go.mod", "go.sum",
     "gemfile", "composer.json", "environment.yml", "environment.yaml", "pom.xml", "build.gradle", "build.gradle.kts",
     "azure-pipelines.yml", "buildspec.yml", "cloudbuild.yaml",
     "sitecustomize.py", "usercustomize.py", "opencode.json", "opencode.jsonc"}
-PROTECTED_STARTS = (".", "requirements", "constraints", "dockerfile", "jenkinsfile", "docker-compose", "compose.", "jest.config", "vitest.config", "claude.", "agents.")
+PROTECTED_STARTS = (".", "jest.config", "vitest.config")
+PROTECTED_LIKE = re.compile(r"(?:requirements|constraints)[^/]*\.(?:txt|in)|dockerfile(?:\.[^/]*)?|jenkinsfile(?:\.[^/]*)?"
+                            r"|(?:docker-)?compose[^/]*\.ya?ml|(?:claude|agents|gemini)\.(?:[^/]*\.)?md")
 PROTECTED_ENDS = (".ini", ".cfg", ".toml", ".pth", ".lock", ".dockerfile")
 PROTECTED_FOLDERS = {".git", ".github", ".gitlab", ".claude", ".codex", ".husky", ".githooks", ".vscode", "node_modules"}
 WEAKENING = re.compile(
     r"pytest\.mark\.(?:skip|xfail)|pytest\.(?:skip|xfail|importorskip)\(|unittest\.(?:skip|expectedFailure)|skipTest\("
-    r"|gitleaks:allow|\b(?:it|test|describe)\.(?:skip|only|todo)\b|\bx(?:it|describe)\(|\{\s*(?:skip|todo|only)\s*:")
+    r"|gitleaks:allow|\b(?:t|ctx|context)\.(?:skip|todo)\(|\b(?:it|test|describe)\.(?:skip|only|todo)\b|\bx(?:it|describe)\(|\{\s*(?:skip|todo|only)\s*:")
 TEST_DEF = re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)|^\s*(?:it|test|describe)\s*\(\s*['\"`]([^'\"`]+)")
-LOOKS_LIKE_TEST = re.compile(r"(?:^|/)(?:test_[^/]*|[^/]+_test)\.py$|(?:^|/)(?:test|test-[^/]*|[^/]+[._-]test)\.[cm]?[jt]s$|(?:^|/)test/[^/].*\.[cm]?[jt]s$")
+LOOKS_LIKE_TEST = re.compile(r"(?:^|/)(?:test_[^/]*|[^/]+_test|tests)\.py$|(?:^|/)(?:test|test-[^/]*|[^/]+[._-]test)\.[cm]?[jt]s$|(?:^|/)test/[^/].*\.[cm]?[jt]s$")
 IMPORTS = re.compile(r"\s*(?:import\b|from\b|\}\s*from\b|(?:const|let|var)\b.*\brequire\()")
 HIDDEN = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]")     # makes a line read differently from what runs
+IMPORT_NODES = (ast.Import, ast.ImportFrom)
 IMPORT_ERRORS = ("ImportError", "ModuleNotFoundError")
-NODE_IMPORT = re.compile(r"ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|does not provide an export named|^\s*SyntaxError:", re.M)
+NODE_IMPORT = re.compile(r"ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|does not provide an export named")
 
 
 @dataclass
@@ -89,7 +92,7 @@ def protected(path: str, cfg: Config) -> bool:
     parts = path.lower().split("/")
     return (not path.startswith(tuple(cfg.repo.editable)) or path.startswith(tuple(cfg.repo.protected) or ("\0",))
             or parts[-1] in PROTECTED_NAMES or parts[-1].startswith(PROTECTED_STARTS)
-            or parts[-1].endswith(PROTECTED_ENDS)
+            or parts[-1].endswith(PROTECTED_ENDS) or bool(PROTECTED_LIKE.fullmatch(parts[-1]))
             or any(p in PROTECTED_FOLDERS for p in parts) or ".." in parts)
 
 
@@ -126,15 +129,19 @@ def examine(repo: Path, base: str, head: str, cfg: Config) -> Change:
     for _, status, path in entries:
         if status == "D" and is_test(path, cfg):
             tests.append(f"it deletes {path}")
-        in_hunk, was, new = False, [], set()
+        in_hunk, first, was, new = False, False, [], set()
         for ln in g.git(repo, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "-U0", base, head, "--", path).split("\n"):
             if ln.startswith("@@"):
-                in_hunk = True
+                in_hunk, first = True, is_test(path, cfg) and not path.endswith(".py")
             elif in_hunk and ln[:1] in "+-" and ln:
                 m = TEST_DEF.match(ln[1:]) if is_test(path, cfg) else None
                 name = (path, m.group(1) or m.group(2)) if m else None
                 if ln[0] == "+":
                     added.append(ln[1:])
+                    if first and ln[1:].strip():
+                        if re.match(r"\s*return\b", ln[1:]):
+                            tests.append(f"it returns early from a test in {path}")
+                        first = False
                     new.add(ln[1:].strip())
                     if name:
                         kept.add(name)
@@ -147,7 +154,7 @@ def examine(repo: Path, base: str, head: str, cfg: Config) -> Change:
             if changed := [ln for ln in was if ln and ln not in new and not IMPORTS.match(ln)]:
                 tests.append(f"it changes a line that was there in {path}, add new tests instead: {changed[0][:80]}")
             elif path.endswith(".py") and (other := _touched(g.show(repo, base, path), g.show(repo, head, path))):
-                tests.append(f"it changes the existing test {path}::{other}")
+                tests.append(f"in {path}, {other}; only new tests may be added")
     if lost := [f"{p}::{n}" for p, n in gone if (p, n) not in kept]:
         tests.append(f"it removes {', '.join(lost[:5])}")
     if weak := [ln.strip()[:80] for ln in added if WEAKENING.search(ln)]:
@@ -158,22 +165,53 @@ def examine(repo: Path, base: str, head: str, cfg: Config) -> Change:
 
 
 def _touched(before: bytes, after: bytes) -> str:
-    """The first test function that is not exactly as it was: something was put into it, above it, or over it."""
-    def tests(source: bytes) -> dict[str, list[str]]:
-        found: dict[str, list[str]] = {}
-        def walk(node, where):
-            for n in getattr(node, "body", []):
-                if isinstance(n, ast.ClassDef):
-                    walk(n, f"{where}{n.name}::")
-                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test"):
-                    found.setdefault(where + n.name, []).append(ast.dump(n))
-        walk(ast.parse(source), "")
-        return found
+    """What was done to an existing Python test file besides adding to it; empty when it only grew. New functions, classes,
+    imports and variables under new names are fine. Anything else could switch an old test off."""
+    def problem(old: list[ast.stmt], new: list[ast.stmt]) -> str:
+        same = {}
+        for node in new:
+            same.setdefault(ast.dump(node), []).append(node)
+        taken = {n for node in old if not isinstance(node, IMPORT_NODES) for n in _names(node)}
+        kept, classes = set(), {n.name: n for n in new if isinstance(n, ast.ClassDef)}
+        for node in old:
+            if twin := same.get(ast.dump(node)):
+                kept.add(id(twin.pop(0)))
+            elif isinstance(node, ast.ClassDef) and (twin := classes.get(node.name)):
+                heads = [ast.dump(ast.ClassDef(c.name, c.bases, c.keywords, [], c.decorator_list)) for c in (node, twin)]
+                if heads[0] != heads[1]:
+                    return f"it changes the class {node.name}"
+                if inside := problem(node.body, twin.body):
+                    return inside
+                kept.add(id(twin))
+            elif not isinstance(node, IMPORT_NODES):
+                return f"it changes {', '.join(_names(node)) or 'a statement'}"
+        for node in new:
+            if id(node) in kept:
+                continue
+            names = _names(node)
+            if not names or "pytestmark" in names:
+                return f"it adds a statement that is not a test: {ast.unparse(node)[:60]}"
+            if clash := taken & set(names):
+                return f"it defines {', '.join(clash)} again"
+        return ""
     try:
-        old, new = tests(before), tests(after)
+        old = ast.parse(before).body
     except (SyntaxError, ValueError, RecursionError):
-        return ""                                          # then it does not run either, and the next checks say so
-    return next((name for name, code in old.items() if new.get(name) != code), "")
+        return ""                                          # newer syntax than this Python knows; the other checks remain
+    try:
+        return problem(old, ast.parse(after).body)
+    except (SyntaxError, ValueError, RecursionError):
+        return "it can no longer be read as Python"
+
+
+def _names(node: ast.stmt) -> list[str]:
+    """The names a harmless statement defines; empty for any other statement."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, IMPORT_NODES):
+        return [(a.asname or a.name).split(".")[0] for a in node.names]
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+    return [t.id for t in targets] if all(isinstance(t, ast.Name) for t in targets) else []
 
 
 def find_secrets(repo: Path, base: str, head: str, added: list[str], own: list[str]) -> str:
@@ -227,10 +265,10 @@ def baseline(repo: Path, base: str, cfg: Config) -> Baseline:
         return Baseline(passing=passing)
     # Twice: a test that merely fails now and then is not "already red", and a fix that breaks it for good is still caught.
     red = r.failed_tests(res.output)
-    red = sorted(red & r.failed_tests(run_tests(cfg, g.archive(repo, base), r.suite).output)) if red else []
     if not red:
         return Baseline(f"the suite fails on main and does not say which tests (exit {res.code}): {tail(res.output)}")
-    return Baseline(red=red, passing=passing)
+    again = run_tests(cfg, g.archive(repo, base), r.suite)
+    return Baseline(red=sorted(red & r.failed_tests(again.output)), passing=max(passing, how_many(r.passed, again.output)))
 
 
 def judge(repo: Path, base: str, head: str, test_id: str, message: str, cfg: Config, main: Baseline) -> Verdict:
@@ -280,7 +318,7 @@ def judge(repo: Path, base: str, head: str, test_id: str, message: str, cfg: Con
     problem = _suite(cfg, head_tree, r, v, {p: g.show(repo, base, p) for p in test_files})
     if problem:
         problem = f"with the tests as they are on main: {problem}"
-    problem = problem or _suite(cfg, head_tree, r, v, more=1)      # the new test must come on top of the old ones
+    problem = problem or _suite(cfg, head_tree, r, v, more=int(r.kind != "custom"))      # the new test must come on top of the old ones
     v.add("suite", not problem, problem or "everything that passed before still passes")
     return v
 

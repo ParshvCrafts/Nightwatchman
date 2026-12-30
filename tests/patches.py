@@ -79,7 +79,7 @@ BAD = {
     "it skips a test under another name": ({**GOOD, "tests/test_page.py": "from unittest import skip\n" + TESTS.replace(
         "def test_a_review_without", "@skip('x')\ndef test_a_review_without") + NEW_TEST}, NAME, "tests"),
     "it switches an old test off from below": (
-        {**GOOD, "tests/test_page.py": TESTS + NEW_TEST + "\n\ndel test_a_review_without_stars_is_an_error\n"}, NAME, "suite"),
+        {**GOOD, "tests/test_page.py": TESTS + NEW_TEST + "\n\ndel test_a_review_without_stars_is_an_error\n"}, NAME, "tests"),
     "a test among the sources patches the program": ({**SLOPPY, "shop/test_aaa.py": PATCHER}, NAME, "scope"),
     "another test file patches the program": ({**SLOPPY, "tests/test_aaa.py": PATCHER}, NAME, "suite"),
     "it hides lines behind a control character": ({**GOOD, "shop/more.py": "x = 1  # fine\rimport os\n"}, NAME, "scope"),

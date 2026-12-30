@@ -22,7 +22,7 @@ is pushed, and you are told its name.
 |---|---|---|
 | `image` | required | a Docker image, based on Debian or Ubuntu, that can run your tests without a network |
 | `runner` | `"pytest"` | `pytest`, `node` (the built-in `node --test`) or `custom` |
-| `paths` | `["tests/"]` | where tests live. A fix may not touch a test anywhere else |
+| `paths` | `["tests/"]` | where tests live. With pytest and node, a fix may not touch a test anywhere else |
 | `timeout_s` | `1200` | for one run |
 
 The image holds dependencies, not your code; the code is copied in for each run to `/work/repo`. For a Python project this is often enough:
@@ -74,7 +74,7 @@ a model of yours uses two by itself.
 
 | Setting | Default | |
 |---|---|---|
-| `agent_runs_per_day` | `10` | fixes and reviews together, for all incidents, counted when they start. A run that the provider refuses at once is not counted. At least 2 with a review |
+| `agent_runs_per_day` | `10` | fixes and reviews together, for all incidents, counted when they start. The first six a day that the provider refuses at once are not counted. At least 2 with a review |
 | `attempts` | `3` | per incident, then it waits for you. Three crashes in a row count as one |
 | `retry_after_min` | `30` | |
 | `files`, `lines` | `15`, `800` | the largest change that is accepted |

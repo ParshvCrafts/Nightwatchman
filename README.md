@@ -67,7 +67,7 @@ flowchart LR
   pr --> you
 ```
 
-1. **Read.** Every few minutes, and between two agent runs, it reads what is new in a log file, a systemd journal or a Docker container's output. The same
+1. **Read.** Every few minutes, and before and after an agent runs, it reads what is new in a log file, a systemd journal or a Docker container's output. The same
    error with other numbers in it is one incident, not a hundred.
 2. **Fix.** The worst open incident goes to the agent with the error, the lines before it and a clone of your repository.
    The agent must write a test that shows the bug, then fix it.
@@ -83,7 +83,7 @@ was tried.
 | Check | What it refuses |
 |---|---|
 | scope | a change outside the folders you listed, or to test settings, dependencies, CI or agent instructions; a test outside your test folders; one that is too big |
-| tests | an existing test that was deleted, skipped or changed in any way; new tests are added next to it |
+| tests | an existing test that was deleted, skipped or edited; a fix may only add tests |
 | secrets | something in the diff that looks like a key |
 | red | a new test that already passes without the fix, so it shows nothing |
 | green | a new test that fails with the fix |

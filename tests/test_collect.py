@@ -169,9 +169,9 @@ def test_no_line_a_stranger_writes_takes_long(line):
 
 
 def test_a_line_that_only_quotes_a_traceback_is_still_an_error():
-    for end in ("'", ""):
-        events, _ = find_events(split(f"ERROR payment failed for ua='{TRACEBACK}{end}\nINFO ok\n"), Source(name="s", path="x"))
-        assert [e.message[:20] for e in events] == ["ERROR payment failed"]
+    for end in ("'\nINFO ok", "\nINFO: ok", "'", f"\nERROR payment failed for ua='{TRACEBACK}\nINFO: ok"):
+        events, _ = find_events(split(f"ERROR payment failed for ua='{TRACEBACK}{end}\n"), Source(name="s", path="x"))
+        assert {e.message[:20] for e in events} == {"ERROR payment failed"}
 
 
 def test_a_traceback_with_a_prefix_on_every_line_is_found():

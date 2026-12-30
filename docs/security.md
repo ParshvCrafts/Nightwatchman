@@ -25,7 +25,8 @@ often quotes a request. And it is a program with a shell. So nothing here relies
 - **The agent can read its own API key** and everything in your repository's history. It can send both to the listed hosts. Use a key
   with a spending limit, and do not keep secrets in the repository.
 - **A test that lies.** The agent writes the new test, so it could write one that prints what the checks want to see. Red and green are
-  a check of quality, not a wall. The same goes for the program itself: a fix could behave differently when it notices a test. The reviewer reads the test, and so should you before you merge.
+  a check of quality, not a wall. The same goes for the program itself and for a
+  new test file: either could behave differently when it notices a test, or meddle with another one. The reviewer reads the test, and so should you before you merge.
 - **Two agents that make the same mistake.** The reviewer is a model too.
 - **A key in an unusual shape.** Masking and the diff scan match patterns. With gitleaks installed the diff is scanned with its rules as well.
 - **A full disk.** Memory, processes, time and the size of one file are limited, the total written is not. The container and what it wrote

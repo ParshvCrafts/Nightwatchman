@@ -73,7 +73,7 @@ def find_events(lines: list[Line], source: Source, start: int = 0) -> tuple[list
     i = start
     while i < len(lines):
         text = lines[i].text
-        block = _bare(lines, i) if TRACEBACK in text else []
+        block = _bare(lines, i) if _starts_traceback(lines, i) else []
         end, message = _traceback(block) if block else (0, "")
         if block and not message and end == len(block) and i + end == len(lines):
             return out, len(lines) - i
@@ -92,6 +92,17 @@ def find_events(lines: list[Line], source: Source, start: int = 0) -> tuple[list
             out.append(Event(text.strip(), evidence(i, i + 1), lines[i].at))
         i += 1
     return out, 0
+
+
+def _starts_traceback(lines: list[Line], i: int) -> bool:
+    """Not every line with these words: a stranger can put them in a request, and must not hide the error that quotes them."""
+    text = lines[i].text.strip()
+    if text == TRACEBACK:
+        return True
+    if not text.endswith(TRACEBACK):
+        return False
+    prefix = lines[i].text.partition(TRACEBACK)[0]
+    return i + 1 == len(lines) or lines[i + 1].text.removeprefix(prefix).startswith((" ", "\t"))
 
 
 def _bare(lines: list[Line], start: int) -> list[Line]:

@@ -20,6 +20,7 @@ from .redact import redact
 from .store import Store, now
 
 AGENT_PAUSE = timedelta(hours=1)
+FREE_OUTAGES = 6                         # a day; after that they count, in case it was no outage
 CRASHES = 3                              # in a row on one incident, before it costs an attempt
 
 
@@ -82,14 +83,11 @@ class Watchman:
             collect.collect(self.store, self.cfg.sources, self.tell)
             if self._paused():
                 return
-            self.store.set_meta("busy_since", now().isoformat())
-            try:
-                self._recover()
-                self._follow_up()
-                if not self._settling() and (inc := self._next()):
-                    self._guarded(inc, self._review if inc["status"] == "in_review" else self._work)
-            finally:
-                self.store.set_meta("busy_since", "")
+            self._recover()
+            self._follow_up()
+            if not self._settling() and (inc := self._next()):
+                self._guarded(inc, self._review if inc["status"] == "in_review" else self._work)
+                collect.collect(self.store, self.cfg.sources, self.tell)      # that may have taken an hour
             self.store.set_meta("last_tick", now().isoformat())
 
     def _paused(self) -> bool:
@@ -145,7 +143,7 @@ class Watchman:
             return None
         midnight = now().replace(hour=0, minute=0, second=0, microsecond=0)
         # Counted when it starts, so that a crash of this program cannot hide a run. Known outages are taken off again.
-        used = self.store.count_since("agent_started", midnight) - self.store.count_since("agent_outage", midnight)
+        used = self.store.count_since("agent_started", midnight) - min(FREE_OUTAGES, self.store.count_since("agent_outage", midnight))
         left = self.cfg.limits.agent_runs_per_day - used
         # A fix that could not be reviewed today is started tomorrow.
         need = {"in_review": 1, "open": 1 if self.cfg.review.when == "never" else 2}
@@ -289,6 +287,7 @@ class Watchman:
         key = f"{base}|{self.cfg.tests}|{sandbox.image_id(self.cfg.tests.image)}"
         cached = json.loads(self.store.meta("baseline", "{}"))
         if cached.get("key") == key:
+            self.store.set_meta("cannot_test", "")
             return gates.Baseline(red=cached["red"], passing=cached["passing"])
         b = gates.baseline(self.repo, base, self.cfg)
         self.store.set_meta("cannot_test", b.problem[:300])
@@ -329,10 +328,10 @@ class Watchman:
         """What `status` warns about and `health` fails on."""
         out = []
         # The log is read at the start of a pass, and a pass may be an agent working for a while. Not for ever, though.
-        busy = self.store.meta("busy_since")
+        busy = self._running()
         for name in collect.blind(self.store, self.cfg.sources, self.longest() if busy else timedelta(minutes=30)):
             out.append(f"the log \"{name}\" has not been read for a while")
-        if problem := self.store.meta("cannot_test"):
+        if (problem := self.store.meta("cannot_test")) and self.store.all("open"):
             out.append(f"no fix can be tested: {problem}")
         if self.store.meta("paused") == "yes":
             out.append("paused (nightwatchman resume)")
@@ -341,6 +340,13 @@ class Watchman:
         if self.store.meta("last_tick") < (now() - max(timedelta(hours=2), self.longest() if busy else timedelta())).isoformat():
             out.append("no pass has been completed for hours")
         return out
+
+    def _running(self) -> bool:
+        try:
+            with Lock(self.state / "lock"):
+                return False
+        except Busy:
+            return True
 
     def longest(self) -> timedelta:
         """How long one pass may take when the agent, the reviewer and every test run use all of their time."""

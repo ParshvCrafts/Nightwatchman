@@ -552,8 +552,9 @@ def test_a_quota_that_ends_after_long_work_counts_as_a_run(shop, local, monkeypa
     assert len(answers(shop, monkeypatch, "Claude usage limit reached\n", took=1200)) == 2
 
 
-def test_a_refusal_at_the_start_costs_nothing(shop, local, monkeypatch):
-    assert len(answers(shop, monkeypatch, "You've hit your session limit\n")) == 12 and shop.incident()["attempts"] == 0
+def test_a_refusal_at_the_start_costs_no_attempt_and_is_free_for_a_while(shop, local, monkeypatch):
+    assert len(answers(shop, monkeypatch, "You've hit your session limit\n")) == 8         # six are free, and a limit of 3 allows two more
+    assert shop.incident()["attempts"] == 0
 
 
 def test_an_answer_that_is_too_big_costs_an_attempt(shop, local, monkeypatch):
@@ -679,12 +680,22 @@ def test_health_knows_a_long_run_from_a_stuck_one(shop):
     s = shop.w.store
     s.set_meta("read_ok:shop", (now() - timedelta(minutes=46)).isoformat())
     assert "has not been read" in shop.w.problems()[0]
-    s.set_meta("busy_since", now().isoformat())
-    assert shop.w.problems() == []
-    s.set_meta("read_ok:shop", (now() - timedelta(hours=9)).isoformat())
-    s.set_meta("last_tick", (now() - timedelta(hours=9)).isoformat())
-    assert len(shop.w.problems()) == 2
+    with Lock(shop.w.state / "lock"):
+        assert shop.w.problems() == []
+        s.set_meta("read_ok:shop", (now() - timedelta(hours=9)).isoformat())
+        s.set_meta("last_tick", (now() - timedelta(hours=9)).isoformat())
+        assert len(shop.w.problems()) == 2
 
+
+def test_health_forgets_a_broken_main_once_it_works_again(shop, play, monkeypatch):
+    good = shop.main()
+    shop.w._baseline(g.refresh(shop.w.repo, shop.cfg.repo.url, "main"))
+    bad = shop.push_main({"tests/test_page.py": "import nothing_here\n"})
+    g.refresh(shop.w.repo, shop.cfg.repo.url, "main")
+    shop.w.store.record("a", "shop", "one", "x", now())
+    assert shop.w._baseline(bad).problem and "no fix can be tested" in shop.w.problems()[0]
+    shop.w._baseline(good)
+    assert shop.w.problems() == []
 
 def test_a_commit_title_cannot_switch_ci_off(shop):
     head = shop.commit({"shop/y.py": "a = 1\n"})

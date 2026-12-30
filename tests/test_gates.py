@@ -1,9 +1,8 @@
 import pytest
 from patches import BAD, GOOD, NAME, NEW_TEST, PAGE, TESTS
 
-from nightwatchman import gates
+from nightwatchman import config, gates
 from nightwatchman import git as g
-from nightwatchman.config import Tests
 from nightwatchman.runners import runner
 
 MESSAGE = "ZeroDivisionError: division by zero"
@@ -103,13 +102,14 @@ def test_what_a_test_prints_cannot_act_on_your_terminal(shop, local):
 
 # ---- found by the second independent review ------------------------------------------------------------------------
 @pytest.mark.parametrize("path", ["shop/poetry.lock", "shop/uv.lock", "shop/yarn.lock", "shop/pnpm-lock.yaml", "shop/Pipfile", "shop/go.mod",
-                                  "shop/Gemfile", "shop/environment.yml", "shop/Jenkinsfile", "shop/app.Dockerfile", "shop/constraints.txt"])
+                                  "shop/Gemfile", "shop/environment.yml", "shop/Jenkinsfile", "shop/app.Dockerfile", "shop/constraints.txt", "shop/requirements-dev.in", "shop/Dockerfile.prod",
+                                  "shop/compose.yaml", "shop/docker-compose.dev.yml", "shop/AGENTS.md"])
 def test_files_that_choose_dependencies_or_drive_ci_are_protected(shop, path):
     assert gates.protected(path, shop.cfg)
 
 
 @pytest.mark.parametrize("path, stray", [
-    ("src/test_a.py", True), ("src/a_test.py", True), ("src/a.test.ts", True), ("src/test/a.js", True), ("src/test.mjs", True),
+    ("src/test_a.py", True), ("src/a_test.py", True), ("src/a.test.ts", True), ("src/test/a.js", True), ("src/test.mjs", True), ("src/tests.py", True),
     ("src/latest.py", False), ("src/contest.js", False), ("src/testing.py", False), ("src/attest/a.js", False)])
 def test_what_a_runner_would_pick_up_as_a_test(path, stray):
     assert bool(gates.LOOKS_LIKE_TEST.search(path)) is stray
@@ -138,7 +138,7 @@ def test_a_test_that_fails_now_and_then_is_not_excused(shop, monkeypatch):
 
 def test_a_broken_case_of_a_parametrised_test_is_not_confused_with_its_neighbour():
     out = "short test summary info\nFAILED tests/a.py::t[f - red] - assert x[1] == 2\nFAILED tests/a.py::t[f - green]\nERROR tests/b.py - boom\n"
-    assert runner(Tests()).failed_tests(out) == {"tests/a.py::t[f - red]", "tests/a.py::t[f - green]", "tests/b.py"}
+    assert runner(config.Tests()).failed_tests(out) == {"tests/a.py::t[f - red]", "tests/a.py::t[f - green]", "tests/b.py"}
 
 
 def test_tests_that_a_project_leaves_out_of_its_archives_still_run(shop, local):
@@ -151,3 +151,46 @@ def test_a_node_test_that_cannot_load_shows_nothing(shop, monkeypatch):
     monkeypatch.setattr(gates, "run_tests", lambda *a: gates.sandbox.Result(1, "Error [ERR_MODULE_NOT_FOUND]: x\n# fail 1\n"))
     v = judge(shop, {"tests/a.test.js": "import './missing.js'\n"}, "tests/a.test.js::a")
     assert v.checks[-1].name == "red" and "could not run" in v.why
+
+
+@pytest.mark.parametrize("path", ["shop/agents.py", "shop/constraints.py", "shop/dockerfile_parser.py", "shop/requirements.py", "shop/compose.py"])
+def test_ordinary_source_files_stay_editable(shop, path):
+    assert not gates.protected(path, shop.cfg)
+
+
+OLD = b"import a\nX = 1\n\n@mark\nclass TestK:\n    y = 2\n    def test_m(self):\n        assert a\n\ndef test_f():\n    assert X\n"
+
+
+@pytest.mark.parametrize("change, says", [
+    (lambda s: s + b"\ndef test_new():\n    assert 1\n", ""),
+    (lambda s: s.replace(b"import a", b"import a, b") + b"\nY = 2\n\nclass TestNew:\n    pass\n", ""),
+    (lambda s: s.replace(b"    y = 2\n", b"    y = 2\n    def test_n(self):\n        assert 1\n"), ""),
+    (lambda s: s.replace(b"@mark", b"@mark\n@skip('flaky')"), "changes the class TestK"),
+    (lambda s: s.replace(b"        assert a", b"        return\n        assert a"), "changes test_m"),
+    (lambda s: s + b"\ndel test_f\n", "not a test: del test_f"),
+    (lambda s: s + b"\nTestK.test_m = None\n", "not a test"),
+    (lambda s: s + b"\npytestmark = skip\n", "not a test"),
+    (lambda s: s + b"\nX = 0\n", "defines X again"),
+    (lambda s: s + b"\nfrom b import c as test_f\n", "defines test_f again"),
+    (lambda s: s + b"\nif 1:\n    test_f = 0\n", "not a test"),
+    (lambda s: s + b"\ndef (\n", "no longer be read")])
+def test_an_old_test_file_may_only_grow(change, says):
+    got = gates._touched(OLD, change(OLD))
+    assert says in got if says else got == ""
+
+
+@pytest.mark.parametrize("line, refused", [("  return;", True), ("  t.skip();", True), ("  const more = 1;", False)])
+def test_an_old_node_test_is_not_switched_off(shop, line, refused):
+    old = "test('a', (t) => {\n  assert.ok(1);\n});\n"
+    shop.push_main({"tests/a.test.js": old})
+    head = shop.commit({"tests/a.test.js": old.replace("  assert", line + "\n  assert")})
+    shop.cfg.tests.runner = "node"
+    assert bool(gates.examine(shop.w.repo, shop.main(), head, shop.cfg).test_problems) is refused
+
+
+def test_one_flaky_failure_on_main_does_not_stop_the_work(shop, monkeypatch):
+    main = g.refresh(shop.w.repo, shop.cfg.repo.url, "main")
+    runs = iter([(1, "short test summary info\nFAILED tests/a.py::one\n1 failed, 4 passed"), (0, "5 passed")])
+    monkeypatch.setattr(gates, "run_tests", lambda *a: gates.sandbox.Result(*next(runs)))
+    b = gates.baseline(shop.w.repo, main, shop.cfg)
+    assert (b.problem, b.red, b.passing) == ("", [], 5)
