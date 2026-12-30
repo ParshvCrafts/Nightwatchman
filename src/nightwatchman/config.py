@@ -66,6 +66,8 @@ class Agent:
 @dataclass
 class Review:
     when: str = "always"                # always | never (pull requests only)
+    model: str = ""                     # presets: another model than the one that writes the fix
+    command: str = ""                   # another command than agent.command, from the same image
     timeout_s: int = 1200
 
 
@@ -111,6 +113,7 @@ class Config:
         return f"nightwatchman-agent-{slug}-{hashlib.sha256(str(self.home).encode()).hexdigest()[:8]}"
 
 
+MODEL = " --model {model}"
 PRESETS = {
     # In all of them, the container is the wall, so the agent's own permission prompts are off inside it.
     "claude": Agent(
@@ -126,6 +129,8 @@ PRESETS = {
         preset="opencode", command="opencode run --auto --print-logs --log-level ERROR --model {model}", model="opencode/big-pickle",
         install="npm install -g --prefix /opt/agent opencode-ai", hosts=["opencode.ai"]),
 }
+# Free limits are per model, so the reviewer brings its own. It also makes for a more independent opinion.
+REVIEW_MODELS = {"opencode": "opencode/deepseek-v4.1-flash-free"}
 SECTIONS = {"repo": Repo, "tests": Tests, "agent": Agent, "review": Review, "ship": Ship, "limits": Limits,
             "notify": Notify}
 
@@ -154,13 +159,17 @@ def _choice(name: str, value: str, allowed: tuple[str, ...]) -> None:
         raise ConfigError(f"{name} must be one of {', '.join(allowed)}, got {value!r}")
 
 
+def _with_model(command: str, model: str) -> str:
+    return command.replace(MODEL, f" --model {shlex.quote(model)}" if model else "")      # none: the agent picks its own
+
+
 def parse(raw: dict, home: Path) -> Config:
     for key in raw:
         if key not in (*SECTIONS, "sources"):
             raise ConfigError(f"unknown section [{key}] (known: {', '.join(SECTIONS)}, sources)")
     made = {name: _section(name, cls, raw.get(name, {})) for name, cls in SECTIONS.items()}
     sources = [_section("sources", Source, s) for s in raw.get("sources", [])]
-    repo, tests, agent = made["repo"], made["tests"], made["agent"]
+    repo, tests, agent, review = made["repo"], made["tests"], made["agent"], made["review"]
 
     if not repo.url:
         raise ConfigError("repo.url is missing")
@@ -181,16 +190,18 @@ def parse(raw: dict, home: Path) -> Config:
         for f in ("model", "command", "install", "env", "hosts"):
             if not getattr(agent, f):
                 setattr(agent, f, getattr(base, f))
-        flag = f" --model {shlex.quote(agent.model)}" if agent.model else ""      # none: the agent picks its own
-        agent.command = agent.command.replace(" --model {model}", flag)
     elif not agent.command:
         raise ConfigError("agent.preset = \"custom\" needs agent.command")
+    if review.model and (review.command or MODEL not in agent.command):
+        raise ConfigError("review.model works with a preset's own command; otherwise name the model in review.command")
+    review.command = review.command or _with_model(agent.command, review.model or REVIEW_MODELS.get(agent.preset) or agent.model)
+    agent.command = _with_model(agent.command, agent.model)
     for h in agent.hosts:
         if not re.fullmatch(r"[a-z0-9.-]+", h):
             raise ConfigError(f"agent.hosts: {h!r} must be a plain host name")
-    _choice("review.when", made["review"].when, ("always", "never"))
+    _choice("review.when", review.when, ("always", "never"))
     _choice("ship.mode", made["ship"].mode, ("pr", "auto"))
-    if made["ship"].mode == "auto" and made["review"].when == "never":
+    if made["ship"].mode == "auto" and review.when == "never":
         raise ConfigError("ship.mode = \"auto\" needs a review: set review.when to \"always\"")
     if not sources:
         raise ConfigError("no [[sources]]: add at least one log to read")

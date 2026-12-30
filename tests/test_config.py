@@ -46,3 +46,20 @@ def test_a_model_can_be_named_for_every_preset(tmp_path, preset, model, says):
     raw = {"repo": {"url": "x", "editable": ["src/"]}, "tests": {"image": "i"}, "sources": [{"path": "a.log"}],
            "agent": {"preset": preset, "model": model}}
     assert config.parse(raw, tmp_path).agent.command == says
+
+
+@pytest.mark.parametrize("agent, review, says", [
+    ({"preset": "claude", "model": "sonnet"}, {}, "claude -p --dangerously-skip-permissions --model sonnet"),
+    ({"preset": "claude", "model": "sonnet"}, {"model": "opus"}, "claude -p --dangerously-skip-permissions --model opus"),
+    ({"preset": "opencode"}, {}, "opencode run --auto --print-logs --log-level ERROR --model opencode/deepseek-v4.1-flash-free"),
+    ({"preset": "claude"}, {"command": "my-reviewer"}, "my-reviewer"),
+    ({"preset": "custom", "command": "a"}, {}, "a"),
+    ({"preset": "custom", "command": "a"}, {"model": "x"}, None),
+    ({"preset": "claude"}, {"command": "b", "model": "x"}, None)])
+def test_the_reviewer_can_be_another_model(tmp_path, agent, review, says):
+    raw = {**OK, "agent": agent, "review": review}
+    if says is None:
+        with pytest.raises(config.ConfigError, match="review.model"):
+            config.parse(raw, tmp_path)
+    else:
+        assert config.parse(raw, tmp_path).review.command == says

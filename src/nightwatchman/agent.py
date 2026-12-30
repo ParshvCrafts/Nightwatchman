@@ -19,6 +19,7 @@ from .redact import clean, redact
 
 NO_QUOTA = re.compile(r"(?i)(?:usage|rate|session|weekly|spend\w*) limit|quota exceeded|exceeded your\b.{0,30}quota|"
                       r"credit balance is too low|too many requests")
+FINAL = re.compile(r"(?i)\berror|reached|exceeded|hit your|too low|too many")
 STATUSES = ("fixed", "not_a_bug", "needs_human", "cannot_fix")
 REF = "refs/nightwatchman/incoming"
 
@@ -157,7 +158,7 @@ def review(cfg: Config, repo: Path, inc: dict, base: str, head: str) -> tuple[bo
     diff = g.git(repo, "diff", "--no-ext-diff", "--no-textconv", base, head, text=False)
     prompt = REVIEW.format(mark=f"=====[{secrets.token_hex(8)}]=====", message=inc["message"], cause=inc["report"].get("cause", ""))
     files = sandbox.Bundle().add_tree(g.archive(repo, head)).add("change.diff", diff).add("prompt.md", prompt.encode())
-    res = _run(cfg, files, f"cd /work/repo && ( {cfg.agent.command} ) < /work/prompt.md", cfg.review.timeout_s, "review.json")
+    res = _run(cfg, files, f"cd /work/repo && ( {cfg.review.command} ) < /work/prompt.md", cfg.review.timeout_s, "review.json")
     raw = _json(res.files["review.json"], "review.json")
     problems = raw.get("problems")
     problems = [_said(cfg, p)[:500] for p in problems[:10]] if isinstance(problems, list) else []
@@ -170,13 +171,14 @@ def _run(cfg: Config, files: sandbox.Bundle, script: str, timeout: int, answer: 
     if cfg.agent.env and not any(os.environ.get(k) for k in cfg.agent.env):
         raise AgentDown(f"no key: set {' or '.join(cfg.agent.env)}")
     res = sandbox.run(cfg.agent_image, ["sh", "-c", script], files, timeout=timeout, hosts=cfg.agent.hosts,
-                      secrets=cfg.agent.env, cwd="/work", collect=(answer, "fix.bundle"), owner=cfg.agent_image)
+                      secrets=cfg.agent.env, cwd="/work", collect=(answer, "fix.bundle"), owner=cfg.agent_image,
+                      hopeless=_refused)
     if answer in res.files:
         return res
     output = clean(res.output).strip()
     said = redact(output[-400:])
     if res.timed_out:
-        if m := NO_QUOTA.search(output[-20_000:]):         # some agents wait for ever when their quota is used up
+        if m := NO_QUOTA.search(output[-20_000:]):
             raise AgentDown(f"it stopped answering after \"{m[0]}\"")
         raise BadAnswer(f"no answer within {timeout} s")
     if "[the container ran out of memory]" in output:
@@ -184,6 +186,12 @@ def _run(cfg: Config, files: sandbox.Bundle, script: str, timeout: int, answer: 
     if res.code != 0:
         raise (AgentDown if NO_QUOTA.search(output[-20_000:]) else AgentCrashed)(f"the agent's command failed (exit {res.code}): {said}")
     raise BadAnswer(f"it finished without writing {answer}: {said}")
+
+
+def _refused(output: str) -> bool:
+    """The last thing it said is that its quota is used up. Some agents then wait for ever instead of stopping."""
+    last = clean(output).strip().rsplit("\n", 1)[-1]
+    return bool(NO_QUOTA.search(last) and FINAL.search(last))
 
 
 def _said(cfg: Config, value) -> str:

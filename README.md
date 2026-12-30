@@ -13,7 +13,7 @@ Someone adds Matcha, which nobody has reviewed yet. The page is empty, and the l
 
 Nightwatchman reads the log. The agent (opencode) is working on it...
   ok  scope    3 files, 22 lines, all in allowed folders
-  ok  tests    none deleted, skipped or weakened
+  ok  tests    none deleted, skipped or switched off
   ok  secrets  none in the diff
   ok  red      the new test fails on today's code
   ok  green    the same test passes with the fix
@@ -156,7 +156,7 @@ Version 0.1, a young project. What has been checked:
 - Real pull requests on GitHub: opened, squash-merged, noticed, and the alarm when the error came back.
 - The three kinds of log and the pytest and node runners, each against the real thing.
 
-Not checked yet: the Codex preset has never run with a real key, there is no macOS run, and auto mode has only been
+Not checked yet: the Claude Code and Codex presets have never run with a real key, there is no macOS run, and auto mode has only been
 exercised against local repositories.
 
 ## Licence

@@ -18,12 +18,14 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 UID = 10001                              # not root, and nobody on your machine
 OUT_LIMIT = 100_000_000                  # bytes read back per file
 OUT_SECONDS = 120
+QUIET_SECONDS = 120                      # silence that makes a hopeless last line final
 LOG_LIMIT = 400_000                      # bytes of output kept (the end of it)
 PROXY_IMAGE = "python:3.12-alpine"
 LABEL = "nightwatchman"
@@ -104,10 +106,12 @@ class Bundle:
 
 
 def run(image: str, argv: list[str], files: Bundle, *, timeout: int, hosts: list[str] | None = None,
-        secrets: list[str] | None = None, cwd: str = "/work/repo", collect: tuple[str, ...] = (), owner: str = "") -> Result:
+        secrets: list[str] | None = None, cwd: str = "/work/repo", collect: tuple[str, ...] = (), owner: str = "",
+        hopeless: Callable[[str], bool] | None = None) -> Result:
     """Run argv in a fresh container. `hosts` opens the proxy to those hosts; `secrets` are names of environment
     variables passed through (by name, so their values never appear on a command line); `owner` marks the container
-    so that sweep() finds it if this process dies; `collect` names the files to bring back from /work/out."""
+    so that sweep() finds it if this process dies; `collect` names the files to bring back from /work/out; `hopeless` looks
+    at the end of the output once it has gone quiet, and True stops the run early, as if its time were up."""
     name = f"nightwatchman-{uuid.uuid4().hex[:12]}"
     created = []                                            # what to clean up, newest last
     try:
@@ -124,7 +128,7 @@ def run(image: str, argv: list[str], files: Bundle, *, timeout: int, hosts: list
                "--log-driver", "none", "--workdir", cwd, "--env", "HOME=/work/home", "--env", "LANG=C.UTF-8",
                "--env", "PYTHONDONTWRITEBYTECODE=1", *extra, "--entrypoint", argv[0], image, *argv[1:])
         files.send(name)
-        code, output, timed_out = _start(name, timeout)
+        code, output, timed_out = _start(name, timeout, hopeless)
         return Result(code, output, {f: data for f in collect if (data := _read_out(name, f)) is not None}, timed_out)
     finally:
         for args in reversed(created):
@@ -155,15 +159,16 @@ def _open_proxy(name: str, network: str, hosts: list[str], created: list, label:
     raise SandboxError("the network proxy did not start")
 
 
-def _start(name: str, timeout: int) -> tuple[int, str, bool]:
+def _start(name: str, timeout: int, hopeless: Callable[[str], bool] | None = None) -> tuple[int, str, bool]:
     p = subprocess.Popen(["docker", "start", "--attach", name], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT)
     chunks: deque[bytes] = deque()
-    size = 0
+    size, last = 0, time.monotonic()
 
     def pump():                                             # keep the tail: endless output must not fill the memory
-        nonlocal size
+        nonlocal size, last
         while data := p.stdout.read1(65536):
+            last = time.monotonic()
             chunks.append(data)
             size += len(data)
             while size - len(chunks[0]) > LOG_LIMIT:
@@ -171,11 +176,16 @@ def _start(name: str, timeout: int) -> tuple[int, str, bool]:
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
-    timed_out = False
-    try:
-        p.wait(timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    timed_out, end = False, time.monotonic() + timeout
+    while not timed_out:
+        try:
+            p.wait(max(0.1, min(5, end - time.monotonic())))
+            break
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            quiet = hopeless and now - last > QUIET_SECONDS
+            timed_out = now >= end or bool(quiet and hopeless(b"".join(list(chunks)[-3:]).decode("utf-8", "replace")))
+    if timed_out:
         docker("kill", name, check=False)
         p.wait(60)
     reader.join(30)

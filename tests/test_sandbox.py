@@ -116,7 +116,7 @@ def test_a_missing_image_is_a_setup_problem():
 def scripted(shop, code):
     """Replace the agent's command with a Python program."""
     import base64
-    shop.cfg.agent.command = f"echo {base64.b64encode(code.encode()).decode()} | base64 -d > /tmp/a.py; python /tmp/a.py"
+    shop.cfg.agent.command = shop.cfg.review.command = f"echo {base64.b64encode(code.encode()).decode()} | base64 -d > /tmp/a.py; python /tmp/a.py"
 
 
 def test_the_agents_commit_arrives_without_its_words_or_its_hooks(shop, images):
@@ -158,6 +158,24 @@ def test_an_agent_that_hangs_on_its_quota_is_an_outage(shop, images):
     inc = {"feedback": "", "source": "s", "count": 1, "first_seen": "x", "last_seen": "x", "message": "m", "evidence": "e"}
     with pytest.raises(agent.AgentDown, match="usage limit"):
         agent.fix(shop.cfg, shop.w.repo, inc, g.refresh(shop.w.repo, shop.cfg.repo.url, "main"))
+
+
+def test_a_refused_agent_is_not_waited_for(shop, images, monkeypatch):
+    monkeypatch.setattr(sandbox, "QUIET_SECONDS", 2)
+    inc = {"feedback": "", "source": "s", "count": 1, "first_seen": "x", "last_seen": "x", "message": "m", "evidence": "e"}
+    scripted(shop, "import time; print('level=ERROR Free usage limit reached', flush=True); time.sleep(99)")
+    t = time.time()
+    with pytest.raises(agent.AgentDown, match="usage limit"):
+        agent.fix(shop.cfg, shop.w.repo, inc, g.refresh(shop.w.repo, shop.cfg.repo.url, "main"))
+    assert time.time() - t < 50
+
+
+@pytest.mark.parametrize("said, refused", [
+    ("level=ERROR error=\"Free usage limit reached. Subscribe\"\n", True), ("You've hit your session limit\n", True),
+    ("Free usage limit reached, trying another way\nRunning the tests\n", False),      # it went on
+    ("reading shop/rate limit.py\n", False), ("", False)])
+def test_only_a_refusal_as_its_last_word_counts(said, refused):
+    assert agent._refused(said) is refused
 
 
 def test_the_task_is_fenced_and_carries_the_evidence(shop, images):
