@@ -35,3 +35,14 @@ def test_the_template_is_valid_once_filled_in(tmp_path, capsys):
     assert cli.main(["--config", str(path), "health"]) == 1       # it has never run
     assert cli.main(["--config", str(path), "report", "ERROR from a person"]) == 0
     assert cli.main(["--config", str(path), "show", "1"]) == 0 and "from a person" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("preset, model, says", [
+    ("claude", "", "claude -p --dangerously-skip-permissions"),
+    ("claude", "sonnet", "claude -p --dangerously-skip-permissions --model sonnet"),
+    ("codex", "x; rm -rf /", "codex exec --sandbox danger-full-access --model 'x; rm -rf /' -"),
+    ("opencode", "", "opencode run --auto --print-logs --log-level ERROR --model opencode/big-pickle")])
+def test_a_model_can_be_named_for_every_preset(tmp_path, preset, model, says):
+    raw = {"repo": {"url": "x", "editable": ["src/"]}, "tests": {"image": "i"}, "sources": [{"path": "a.log"}],
+           "agent": {"preset": preset, "model": model}}
+    assert config.parse(raw, tmp_path).agent.command == says

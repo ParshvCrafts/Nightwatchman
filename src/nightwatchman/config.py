@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -49,6 +50,7 @@ class Source:
 @dataclass
 class Agent:
     preset: str = "claude"              # claude | codex | opencode | custom
+    model: str = ""                     # presets: another model than the agent's default
     command: str = ""                   # custom: a shell command; the task is on standard input
     install: str = ""                   # custom: a Dockerfile RUN line that installs it
     env: list[str] = field(default_factory=list)           # names of the variables that hold its key
@@ -107,16 +109,16 @@ class Config:
 PRESETS = {
     # In all of them, the container is the wall, so the agent's own permission prompts are off inside it.
     "claude": Agent(
-        preset="claude", command="claude -p --dangerously-skip-permissions",
+        preset="claude", command="claude -p --dangerously-skip-permissions --model {model}",
         install="npm install -g --prefix /opt/agent @anthropic-ai/claude-code",
         env=["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], hosts=["api.anthropic.com"]),
     "codex": Agent(
-        preset="codex", command="codex exec --sandbox danger-full-access -",
+        preset="codex", command="codex exec --sandbox danger-full-access --model {model} -",
         install="npm install -g --prefix /opt/agent @openai/codex",
         env=["CODEX_API_KEY"], hosts=["api.openai.com"]),
     # A free model without an account. Its provider may keep what it reads, so use it for code that is public anyway.
     "opencode": Agent(
-        preset="opencode", command="opencode run --auto --print-logs --log-level ERROR -m opencode/big-pickle",
+        preset="opencode", command="opencode run --auto --print-logs --log-level ERROR --model {model}", model="opencode/big-pickle",
         install="npm install -g --prefix /opt/agent opencode-ai", hosts=["opencode.ai"]),
 }
 SECTIONS = {"repo": Repo, "tests": Tests, "agent": Agent, "review": Review, "ship": Ship, "limits": Limits,
@@ -171,9 +173,11 @@ def parse(raw: dict, home: Path) -> Config:
     _choice("agent.preset", agent.preset, (*PRESETS, "custom"))
     if agent.preset in PRESETS:
         base = PRESETS[agent.preset]
-        for f in ("command", "install", "env", "hosts"):
+        for f in ("model", "command", "install", "env", "hosts"):
             if not getattr(agent, f):
                 setattr(agent, f, getattr(base, f))
+        flag = f" --model {shlex.quote(agent.model)}" if agent.model else ""      # none: the agent picks its own
+        agent.command = agent.command.replace(" --model {model}", flag)
     elif not agent.command:
         raise ConfigError("agent.preset = \"custom\" needs agent.command")
     for h in agent.hosts:

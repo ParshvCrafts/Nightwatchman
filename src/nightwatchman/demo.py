@@ -42,9 +42,9 @@ def serve(work: Path, log: Path, teas: list[dict]) -> str:
                               timeout=60).stdout.decode()
 
 
-def settings(folder: Path, bare: Path, preset: str, log: Path) -> config.Config:
+def settings(folder: Path, bare: Path, preset: str, log: Path, model: str = "") -> config.Config:
     raw = {"repo": {"url": bare.as_posix(), "editable": ["shop/", "tests/"]}, "tests": {"image": IMAGE},
-           "sources": [{"name": "shop", "path": log.as_posix()}], "agent": {"preset": preset}}
+           "sources": [{"name": "shop", "path": log.as_posix()}], "agent": {"preset": preset, "model": model}}
     if preset == "scripted":
         code = base64.b64encode((EXAMPLE / "scripted_agent.py").read_bytes()).decode()
         raw["agent"] = {"preset": "custom", "command": "python /opt/scripted_agent.py",
@@ -71,12 +71,12 @@ def build_images(cfg: config.Config) -> None:
     agent.build_image(cfg)
 
 
-def run(folder: Path, preset: str) -> int:
+def run(folder: Path, preset: str, model: str = "") -> int:
     folder.mkdir(parents=True)
     log, bare = folder / "shop.log", make_repo(folder)
     work = folder / "shop-work"
     log.touch()
-    cfg = settings(folder, bare, preset, log)
+    cfg = settings(folder, bare, preset, log, model)
     print("Building the two images (a few minutes the first time)...", flush=True)
     build_images(cfg)
     w = Watchman(cfg)

@@ -207,7 +207,7 @@ def cmd_demo(args) -> int:
     if env and not any(os.environ.get(k) for k in env):
         print(f"Set {' or '.join(env)} first, or use a free model without a key: nightwatchman demo --agent opencode")
         return 1
-    return demo.run(folder.resolve(), preset)
+    return demo.run(folder.resolve(), preset, args.model)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -227,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     d = add("demo", cmd_demo, "watch it fix a real bug in a tiny example shop")
     d.add_argument("--scripted", action="store_true", help="use a stand-in for the agent: no model, no key")
     d.add_argument("--agent", choices=list(config.PRESETS), default="claude")
+    d.add_argument("--model", default="", help="another model than the agent's default")
     d.add_argument("--folder", help="where to work (default: a new temporary folder)")
     add("init", cmd_init, "write a settings file to fill in")
     add("check", cmd_check, "try every part once and say what to fix")

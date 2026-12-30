@@ -63,7 +63,7 @@ Reading starts at the end of the log: errors from before the first run are histo
 
 ## `[agent]` and `[review]`
 
-`agent.preset`, `command`, `install`, `env` and `hosts` are described in [agents.md](agents.md). `agent.timeout_s` is 2700.
+`agent.preset`, `model`, `command`, `install`, `env` and `hosts` are described in [agents.md](agents.md). `agent.timeout_s` is 2700.
 
 `review.when` is `"always"`, `"larger"` (small fixes skip it, see [auto-mode.md](auto-mode.md)) or `"never"` (pull requests only).
 `review.timeout_s` is 1200.

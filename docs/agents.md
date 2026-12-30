@@ -16,7 +16,8 @@ key made for this, with a spending limit.
 
 **About free models.** The provider may keep what it reads and use it for training, and there is a daily limit. That is fine for
 the demo or for a repository that is public anyway. When the limit is reached, nothing is lost: the incident keeps its
-place and the next try is an hour later.
+place and the next try is an hour later. The limit is per model, so you can also name another one, such as
+`--model opencode/deepseek-v4.1-flash-free` for the demo.
 
 ## Change a part of a preset
 
@@ -25,7 +26,7 @@ Anything you set wins over the preset. A cheaper model, for example:
 ```toml
 [agent]
 preset = "claude"
-command = "claude -p --dangerously-skip-permissions --model sonnet"
+model = "sonnet"
 ```
 
 ## Plug in another one
