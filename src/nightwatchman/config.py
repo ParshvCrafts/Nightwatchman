@@ -116,8 +116,8 @@ PRESETS = {
         env=["CODEX_API_KEY"], hosts=["api.openai.com"]),
     # A free model without an account. Its provider may keep what it reads, so use it for code that is public anyway.
     "opencode": Agent(
-        preset="opencode", command="opencode run --auto -m opencode/big-pickle",
-        install="npm install -g --prefix /opt/agent opencode-ai", hosts=["opencode.ai", "models.dev"]),
+        preset="opencode", command="opencode run --auto --print-logs --log-level ERROR -m opencode/big-pickle",
+        install="npm install -g --prefix /opt/agent opencode-ai", hosts=["opencode.ai"]),
 }
 SECTIONS = {"repo": Repo, "tests": Tests, "agent": Agent, "review": Review, "ship": Ship, "limits": Limits,
             "notify": Notify}

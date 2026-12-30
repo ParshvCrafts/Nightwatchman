@@ -134,6 +134,14 @@ def test_unusable_answers(shop, images, code, error):
         agent.fix(shop.cfg, shop.w.repo, inc, base)
 
 
+def test_an_agent_that_hangs_on_its_quota_is_an_outage(shop, images):
+    scripted(shop, "import time; print('\\x1b[31mFree usage limit\\x1b[0m reached', flush=True); time.sleep(99)")
+    shop.cfg.agent.timeout_s = 5
+    inc = {"feedback": "", "source": "s", "count": 1, "first_seen": "x", "last_seen": "x", "message": "m", "evidence": "e"}
+    with pytest.raises(agent.AgentDown, match="usage limit"):
+        agent.fix(shop.cfg, shop.w.repo, inc, g.refresh(shop.w.repo, shop.cfg.repo.url, "main"))
+
+
 def test_the_task_is_fenced_and_carries_the_evidence(shop, images):
     scripted(shop, """
 import sys, json

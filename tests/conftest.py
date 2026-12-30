@@ -101,9 +101,8 @@ def built():
     folder = Path(tempfile.mkdtemp())
     cfg = demo.settings(folder, folder / "x.git", "scripted", folder / "x.log")
     demo.build_images(cfg)
-    sandbox.docker("tag", cfg.agent_image, "nightwatchman-test-agent")        # keeps the layers for the other workers
+    yield cfg.agent_image
     sandbox.docker("rmi", cfg.agent_image)
-    return "nightwatchman-test-agent"
 
 
 @pytest.fixture

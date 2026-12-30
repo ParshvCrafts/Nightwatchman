@@ -141,3 +141,8 @@ def test_secrets_are_masked(line, secret):
 def test_ordinary_lines_are_not_masked():
     line = "ERROR order 17 failed: tokenizer returned 3 items for user/17 at https://example.com/a:b"
     assert redact(line) == line
+
+
+def test_a_coloured_error_is_found_and_its_codes_never_reach_your_terminal(store, log):
+    messages, _ = feed(store, log, "", "\x1b[31mERROR\x1b[0m disk \x1b]0;title\x07full\r\n")
+    assert messages == ["ERROR disk full"]

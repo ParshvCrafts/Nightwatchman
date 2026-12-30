@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import Source
-from .redact import redact
+from .redact import clean, redact
 from .store import Store, now
 
 MAX_READ = 20_000_000                    # bytes per tick and file; the rest waits for the next tick
@@ -183,6 +183,7 @@ def collect(store: Store, sources: list[Source], tell) -> int:
         key = f"cursor:{s.name}"
         try:
             lines, cursor = READERS[s.type](s, store.meta(key))
+            lines = [Line(clean(ln.text), ln.at) for ln in lines]
             before = json.loads(store.meta(f"context:{s.name}", '{"lines": [], "unfinished": 0}'))
             old = [Line(t, now()) for t in before["lines"]]
             every = old + lines

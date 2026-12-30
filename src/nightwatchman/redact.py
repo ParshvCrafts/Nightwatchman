@@ -1,4 +1,7 @@
-"""Mask secrets before a log line reaches a model. Pattern matching: it catches common shapes, not every secret."""
+"""Make a stranger's text safe to pass on: no terminal control codes, and secrets masked before a model sees them.
+
+Masking is pattern matching: it catches common shapes, not every secret.
+"""
 from __future__ import annotations
 
 import re
@@ -17,6 +20,14 @@ PATTERNS = [
                r"[\w.-]*[\"']?\s*[=:]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)"),
     re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s/:@]*:)[^\s/@]+(?=@)"),
 ]
+
+
+CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def clean(text: str) -> str:
+    """Without colours and other terminal codes. They would hide a word like ERROR from a search, and act on your screen."""
+    return CONTROL.sub("", text)
 
 
 def redact(text: str) -> str:

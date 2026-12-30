@@ -15,8 +15,10 @@ from pathlib import Path
 from . import git as g
 from . import sandbox
 from .config import Config
-from .redact import redact
+from .redact import clean, redact
 
+NO_QUOTA = re.compile(r"(?i)(?:usage|rate|session|weekly|spend\w*) limit|quota exceeded|exceeded your\b.{0,30}quota|"
+                      r"credit balance is too low|too many requests")
 STATUSES = ("fixed", "not_a_bug", "needs_human", "cannot_fix")
 REF = "refs/nightwatchman/incoming"
 
@@ -117,7 +119,7 @@ def fix(cfg: Config, repo: Path, inc: dict, base: str) -> tuple[Report, str]:
     bundle.unlink()
     res = _run(cfg, files, SCRIPT.format(command=cfg.agent.command), cfg.agent.timeout_s, "report.json")
     raw = _json(res.files["report.json"], "report.json")
-    report = Report(*(str(raw.get(k) or "").strip()[:n] for k, n in (("status", 40), ("cause", 2000), ("summary", 200), ("test", 300))))
+    report = Report(*(clean(str(raw.get(k) or "")).strip()[:n] for k, n in (("status", 40), ("cause", 2000), ("summary", 200), ("test", 300))))
     if report.status not in STATUSES:
         raise BadAnswer(f"the report has an unknown status: {report.status!r}")
     commit = ""
@@ -152,7 +154,7 @@ def review(cfg: Config, repo: Path, inc: dict, base: str, head: str) -> tuple[bo
     res = _run(cfg, files, f"cd /work/repo && ( {cfg.agent.command} ) < /work/prompt.md", cfg.review.timeout_s, "review.json")
     raw = _json(res.files["review.json"], "review.json")
     problems = raw.get("problems")
-    problems = [str(p)[:500] for p in problems[:10]] if isinstance(problems, list) else []
+    problems = [clean(str(p))[:500] for p in problems[:10]] if isinstance(problems, list) else []
     if raw.get("verdict") not in ("approve", "reject"):
         raise BadAnswer("the review has no verdict")
     return raw["verdict"] == "approve" and not problems, problems or ["rejected without a reason"]
@@ -165,8 +167,11 @@ def _run(cfg: Config, files: sandbox.Bundle, script: str, timeout: int, answer: 
                       secrets=cfg.agent.env, cwd="/work", collect=True, owner=cfg.agent_image)
     if answer in res.files:
         return res
-    said = redact(res.output.strip()[-400:])
+    output = clean(res.output).strip()
+    said = redact(output[-400:])
     if res.timed_out:
+        if m := NO_QUOTA.search(output[-20_000:]):         # some agents wait for ever when their quota is used up
+            raise AgentDown(f"it stopped answering after \"{m[0]}\"")
         raise BadAnswer(f"no answer within {timeout} s")
     if res.code != 0:
         raise AgentDown(f"the agent's command failed (exit {res.code}): {said}")

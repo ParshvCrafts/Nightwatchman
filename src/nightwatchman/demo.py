@@ -49,7 +49,20 @@ def settings(folder: Path, bare: Path, preset: str, log: Path) -> config.Config:
         code = base64.b64encode((EXAMPLE / "scripted_agent.py").read_bytes()).decode()
         raw["agent"] = {"preset": "custom", "command": "python /opt/scripted_agent.py",
                         "install": f"echo {code} | base64 -d > /opt/scripted_agent.py"}
-    return config.parse(raw, folder / f"watchman-{preset}")
+    path = folder / f"watchman-{preset}" / "nightwatchman.toml"
+    path.parent.mkdir()
+    path.write_text(_toml(raw), encoding="utf-8")         # a real settings file, so every other command works on it too
+    return config.load(path)
+
+
+def _toml(raw: dict) -> str:
+    """JSON strings and lists are valid TOML."""
+    out = []
+    for name, value in raw.items():
+        for table in value if isinstance(value, list) else [value]:
+            out.append(f"[[{name}]]" if isinstance(value, list) else f"[{name}]")
+            out += [f"{k} = {json.dumps(v)}" for k, v in table.items()] + [""]
+    return "\n".join(out)
 
 
 def build_images(cfg: config.Config) -> None:
@@ -77,16 +90,19 @@ def run(folder: Path, preset: str) -> int:
     w.tick()
 
     inc = w.store.all()[0]
+    show = f"nightwatchman --config \"{cfg.home / 'nightwatchman.toml'}\" show {inc['id']}"
     for c in inc["report"].get("checks", []):
         print(f"  {'ok ' if c['ok'] else 'NO '} {c['name']:<8} {c['detail']}")
     if inc["status"] != "pr_open":
         print(f"\nNot fixed. The incident is now \"{inc['status']}\": {inc['note']}")
+        print(f"Its whole story: {show}")
         return 1
     print("\nThe fix:\n" + _indent(g.git(bare, "show", "--format=%s", inc["fix_sha"])))
     g.git(work, "fetch", "-q", str(bare), inc["branch"])
     g.git(work, "merge", "-q", "--ff-only", "FETCH_HEAD")
     print("\nThe page with that branch merged:\n" + _indent(serve(work, log, [*TEAS, MATCHA])))
-    print(f"\nEverything is in {folder}; delete it when you are done.")
+    print(f"\nIts whole story: {show}\n"
+          f"To clean up, delete {folder} and run: docker rmi {cfg.agent_image} {IMAGE}")
     return 0
 
 
