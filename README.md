@@ -45,6 +45,9 @@ python -m venv .venv
 The first run builds two Docker images, which takes a few minutes. With `ANTHROPIC_API_KEY` set, plain
 `nightwatchman demo` uses Claude Code.
 
+The free model has a usage limit, shared by the fix and its review. If it runs out halfway, the fix is kept and the demo prints
+its config file: `nightwatchman --config <that file> run` an hour or more later carries on with the review.
+
 ## How it works
 
 ```mermaid
