@@ -12,6 +12,8 @@ import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from . import login
+
 
 class ConfigError(Exception):
     pass
@@ -57,10 +59,28 @@ class Agent:
     env: list[str] = field(default_factory=list)           # names of the variables that hold its key
     hosts: list[str] = field(default_factory=list)         # the only hosts it may reach (HTTPS)
     timeout_s: int = 2700
+    login: bool = False                 # codex only: use the sign-in on this computer (a ChatGPT plan) instead of a key
 
     def keys(self) -> list[str]:
         """The values of its keys, to look for them where they do not belong."""
-        return [v for name in self.env if len(v := os.environ.get(name, "")) >= 8]
+        found = [os.environ.get(name, "") for name in self.env]
+        if self.login:
+            try:
+                found += login.tokens().values()
+            except login.NoLogin:
+                pass                                       # then no agent can run either
+        return [v for v in found if len(v) >= 8]
+
+    def missing(self) -> str:
+        """What keeps it from starting, or "" when it has what it needs."""
+        if self.login:
+            try:
+                login.prepare()
+            except login.NoLogin as e:
+                return str(e)
+        elif self.env and not any(os.environ.get(k) for k in self.env):
+            return f"no key: set {' or '.join(self.env)}"
+        return ""
 
 
 @dataclass
@@ -149,7 +169,7 @@ def _section(name: str, cls, raw):
             raise ConfigError(f"{name}.{key} must be a {type(default).__name__}, got {value!r}")
         if isinstance(default, list) and not all(isinstance(v, str) for v in value):
             raise ConfigError(f"{name}.{key} must be a list of strings")
-        if isinstance(value, (int, float)) and value <= 0:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value <= 0:
             raise ConfigError(f"{name}.{key} must be more than 0")
     return cls(**raw)
 
@@ -186,6 +206,10 @@ def parse(raw: dict, home: Path) -> Config:
         raise ConfigError("tests.runner = \"custom\" needs suite, one (with {test}), passed and failed")
     _choice("agent.preset", agent.preset, (*PRESETS, "custom"))
     named = agent.model                                    # yours: then your code goes to that model and to no other
+    if agent.login:
+        if agent.preset != "codex" or agent.command or agent.env:
+            raise ConfigError("agent.login works with the codex preset and its own command")
+        agent.env, agent.hosts = [login.NAME], agent.hosts or list(login.HOSTS)
     if agent.preset in PRESETS:
         base = PRESETS[agent.preset]
         for f in ("model", "command", "install", "env", "hosts"):
@@ -193,6 +217,8 @@ def parse(raw: dict, home: Path) -> Config:
                 setattr(agent, f, getattr(base, f))
     elif not agent.command:
         raise ConfigError("agent.preset = \"custom\" needs agent.command")
+    if agent.login:
+        agent.command = login.INSTALL + agent.command
     if review.model and (review.command or MODEL not in agent.command):
         raise ConfigError("review.model works with a preset's own command; otherwise name the model in review.command")
     review.command = review.command or _with_model(agent.command, review.model or named or REVIEW_MODELS.get(agent.preset, ""))

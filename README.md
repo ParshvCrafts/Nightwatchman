@@ -39,14 +39,24 @@ cd Nightwatchman
 python -m venv .venv
 .venv/bin/pip install .                        # Windows: .venv\Scripts\pip install .
 .venv/bin/nightwatchman demo --scripted        # a stand-in for the agent: no model, no key, under a minute
-.venv/bin/nightwatchman demo --agent opencode  # a real agent on a free model, no key
+.venv/bin/nightwatchman agents                 # which real agents you can use, and which are ready on this computer
+.venv/bin/nightwatchman demo --agent claude    # or codex, or opencode
 ```
 
-The first run builds two Docker images, which takes a few minutes. With `ANTHROPIC_API_KEY` set, plain
-`nightwatchman demo` uses Claude Code.
+The first run builds two Docker images, which takes a few minutes.
 
-The free model has a usage limit, shared by the fix and its review. If it runs out halfway, the fix is kept and the demo prints
-its config file: `nightwatchman --config <that file> run` an hour or more later carries on with the review.
+### Which agent?
+
+You bring the coding agent, and a better one fixes more.
+
+| Agent | What it needs | Good for |
+|---|---|---|
+| Claude Code | a Claude plan (`claude setup-token`) or an API key | real work |
+| Codex | a ChatGPT plan (`codex login`, then `--login`) or an API key | real work |
+| OpenCode, free model | nothing | a first look. Its limit is small and can stop a fix halfway, and its provider may keep your code |
+| any other | a command that reads a task and edits a folder | your own setup |
+
+If you already pay for one of the first two, use that one. [docs/agents.md](docs/agents.md) has the steps for each.
 
 ## How it works
 
@@ -156,11 +166,13 @@ Version 0.1, a young project. What has been checked:
 
 - The test suite passes on Windows 11 with Python 3.13 and in Linux containers with Python 3.11, including the sandbox
   tests against a real Docker. Twenty-four kinds of bad patch are each refused by the check that is meant to refuse them.
-- From a clean clone, OpenCode with a free model found and fixed the demo's bug.
+- From a clean clone, Codex on a ChatGPT plan found and fixed the demo's bug, and a second Codex reviewed and approved it.
+  Given a bad fix that passes every other check, that reviewer refused it, three times out of three.
+- OpenCode with a free model found and fixed the same bug, but its limit ran out before the review.
 - Real pull requests on GitHub: opened, squash-merged, noticed, and the alarm when the error came back.
 - The three kinds of log and the pytest and node runners, each against the real thing.
 
-Not checked yet: the Claude Code and Codex presets have never run with a real key, there is no macOS run, and auto mode has only been
+Not checked yet: the Claude Code preset and Codex with an API key have never run for real, there is no macOS run, and auto mode has only been
 exercised against local repositories.
 
 ## Licence

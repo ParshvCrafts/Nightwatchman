@@ -7,12 +7,38 @@ inside a container made from your test image, so it can run your tests.
 |---|---|---|---|
 | `claude` | Claude Code | `ANTHROPIC_API_KEY`, or `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` | `api.anthropic.com` |
 | `codex` | Codex CLI | `CODEX_API_KEY` | `api.openai.com` |
+| `codex` with `login = true` | Codex CLI | none: the Codex sign-in on this computer (a ChatGPT plan) | `chatgpt.com` |
 | `opencode` | OpenCode with a free model | none | `opencode.ai` |
 
 The agents' own permission prompts are switched off. Nobody is there to answer them, and the container is the wall.
 
 The key is passed by name, so it never appears in a command line or in the settings file. The agent itself can read it. Use a
 key made for this, with a spending limit.
+
+## Which one to choose
+
+`nightwatchman agents` lists them and says which are ready on this computer. `nightwatchman demo --agent NAME` tries one on a
+small bug without touching anything of yours.
+
+- **You have a Claude plan:** run `claude setup-token`, put the token in `CLAUDE_CODE_OAUTH_TOKEN`, and use `claude`.
+- **You have a ChatGPT plan:** run `codex login` and set `login = true` (below).
+- **It runs on a server, or for a team:** use an API key with a spending limit. It does not run out with your own work, and you can
+  revoke it alone.
+- **You only want to look:** `opencode` needs no account.
+
+## Codex with a ChatGPT plan
+
+```toml
+[agent]
+preset = "codex"
+login = true
+```
+
+For the demo: `nightwatchman demo --agent codex --login`. Before each run Nightwatchman reads the sign-in from `~/.codex/auth.json` (or
+`CODEX_HOME`) and passes on only the short-lived part. The part that renews the sign-in stays outside, so a run cannot sign you out.
+Inside, the agent can still read that short-lived token, which is valid for some days and acts as you. Codex renews it when you use Codex
+on this computer; if it runs out, you are told and the incident waits. It has to be stored in that file, not in the system's keyring.
+OpenAI recommends API keys for automation, so take this for your own computer and an API key for a server.
 
 **About free models.** The provider may keep what it reads and use it for training, and there is a daily limit. That is fine for
 the demo or for a repository that is public anyway. When the limit is reached, nothing is lost: the incident keeps its

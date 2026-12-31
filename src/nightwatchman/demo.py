@@ -43,9 +43,9 @@ def serve(work: Path, log: Path, teas: list[dict]) -> str:
 
 
 def settings(folder: Path, bare: Path, preset: str, log: Path, model: str = "",
-             review_model: str = "") -> config.Config:
+             review_model: str = "", login: bool = False) -> config.Config:
     raw = {"repo": {"url": bare.as_posix(), "editable": ["shop/", "tests/"]}, "tests": {"image": IMAGE},
-           "sources": [{"name": "shop", "path": log.as_posix()}], "agent": {"preset": preset, "model": model},
+           "sources": [{"name": "shop", "path": log.as_posix()}], "agent": {"preset": preset, "model": model, "login": login},
            "review": {"model": review_model}}
     if preset == "scripted":
         code = base64.b64encode((EXAMPLE / "scripted_agent.py").read_bytes()).decode()
@@ -73,12 +73,12 @@ def build_images(cfg: config.Config) -> None:
     agent.build_image(cfg)
 
 
-def run(folder: Path, preset: str, model: str = "", review_model: str = "") -> int:
+def run(folder: Path, preset: str, model: str = "", review_model: str = "", login: bool = False) -> int:
     folder.mkdir(parents=True)
     log, bare = folder / "shop.log", make_repo(folder)
     work = folder / "shop-work"
     log.touch()
-    cfg = settings(folder, bare, preset, log, model, review_model)
+    cfg = settings(folder, bare, preset, log, model, review_model, login)
     print("Building the two images (a few minutes the first time)...", flush=True)
     build_images(cfg)
     w = Watchman(cfg)

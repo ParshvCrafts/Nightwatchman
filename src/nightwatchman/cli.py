@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 
 from . import agent, collect, config, demo, gates, sandbox, ship
@@ -34,7 +35,7 @@ type = "file"                         # file, journal (systemd) or docker
 path = "/var/log/myapp.log"
 
 [agent]
-preset = "claude"                     # claude, codex, opencode or custom; a key comes from the environment
+preset = "claude"                     # claude, codex, opencode or custom; to choose: nightwatchman agents
 
 [ship]
 mode = "pr"                           # "auto" merges, deploys, watches and undoes by itself: read docs/auto-mode.md first
@@ -75,8 +76,8 @@ def cmd_check(args) -> int:
         return f"{b.passing or 'some'} pass on {cfg.repo.branch}" + (f", {len(b.red)} already fail" if b.red else "")
 
     def key():
-        if cfg.agent.env and not any(os.environ.get(k) for k in cfg.agent.env):
-            raise RuntimeError(f"set {' or '.join(cfg.agent.env)} in the environment")
+        if problem := cfg.agent.missing():
+            raise RuntimeError(problem)
 
     def image():
         agent.build_image(cfg)
@@ -200,11 +201,37 @@ def cmd_demo(args) -> int:
         print(f"{folder} exists already")
         return 1
     preset = "scripted" if args.scripted else args.agent
-    env = config.PRESETS[preset].env if preset in config.PRESETS else []
-    if env and not any(os.environ.get(k) for k in env):
-        print(f"Set {' or '.join(env)} first, or use a free model without a key: nightwatchman demo --agent opencode")
+    if args.login and preset != "codex":
+        print("--login goes with --agent codex. For a Claude plan run `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN.")
         return 1
-    return demo.run(folder.resolve(), preset, args.model, args.review_model)
+    problem = replace(config.PRESETS[preset], login=args.login).missing() if preset in config.PRESETS else ""
+    if problem:
+        print(f"{problem}\n\nYour choices:\n")
+        cmd_agents(args)
+        return 1
+    return demo.run(folder.resolve(), preset, args.model, args.review_model, args.login)
+
+
+CHOICES = """claude     Claude Code. A strong choice for real work.
+           With a Claude plan: run `claude setup-token`, then set CLAUDE_CODE_OAUTH_TOKEN. It uses your plan's limits.
+           With an API key: set ANTHROPIC_API_KEY. You pay for what it uses.
+codex      Codex. A strong choice for real work.
+           With a ChatGPT plan: sign in with `codex login`, then agent.login = true. It uses your plan's limits.
+           With an API key: set CODEX_API_KEY. You pay for what it uses.
+opencode   OpenCode with a free model. No account, but it has a small limit that can stop a fix halfway, and its provider
+           may keep your code. For a first look, not for private code.
+custom     Any command that reads a task and edits a folder: docs/agents.md
+"""
+
+
+def cmd_agents(args) -> int:
+    print(CHOICES)
+    ready = [f"{name} ({'free' if not a.env else 'key found'})" for name, a in config.PRESETS.items() if not a.missing()]
+    if not config.Agent(login=True).missing():
+        ready.append("codex (sign-in found, with agent.login or `demo --agent codex --login`)")
+    print("Ready on this computer: " + ", ".join(ready))
+    print("Set your choice as agent.preset in the settings file, or try it with: nightwatchman demo --agent NAME")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -224,9 +251,11 @@ def main(argv: list[str] | None = None) -> int:
     d = add("demo", cmd_demo, "watch it fix a real bug in a tiny example shop")
     d.add_argument("--scripted", action="store_true", help="use a stand-in for the agent: no model, no key")
     d.add_argument("--agent", choices=list(config.PRESETS), default="claude")
+    d.add_argument("--login", action="store_true", help="codex: use the sign-in on this computer (a ChatGPT plan), not a key")
     d.add_argument("--model", default="", help="another model than the agent's default")
     d.add_argument("--review-model", default="", help="another model for the second agent, which reviews the fix")
     d.add_argument("--folder", help="where to work (default: a new temporary folder)")
+    add("agents", cmd_agents, "which coding agents you can plug in, and which are ready on this computer")
     add("init", cmd_init, "write a settings file to fill in")
     add("check", cmd_check, "try every part once and say what to fix")
     r = add("run", cmd_run, "one pass: read the logs, follow up, work on one incident")

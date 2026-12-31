@@ -6,7 +6,6 @@ JSON file. What it says in there is a claim; gates.py checks it.
 from __future__ import annotations
 
 import json
-import os
 import re
 import secrets
 import time
@@ -170,8 +169,8 @@ def review(cfg: Config, repo: Path, inc: dict, base: str, head: str) -> tuple[bo
 
 
 def _run(cfg: Config, files: sandbox.Bundle, script: str, timeout: int, answer: str) -> sandbox.Result:
-    if cfg.agent.env and not any(os.environ.get(k) for k in cfg.agent.env):
-        raise AgentDown(f"no key: set {' or '.join(cfg.agent.env)}")
+    if problem := cfg.agent.missing():
+        raise AgentDown(problem)
     started = time.monotonic()
     try:
         res = sandbox.run(cfg.agent_image, ["sh", "-c", script], files, timeout=timeout, hosts=cfg.agent.hosts,

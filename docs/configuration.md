@@ -63,7 +63,7 @@ A file does not say when a line was written, so its lines count from the moment 
 
 ## `[agent]` and `[review]`
 
-`agent.preset`, `model`, `command`, `install`, `env` and `hosts` are described in [agents.md](agents.md). `agent.timeout_s` is 2700.
+`agent.preset`, `login`, `model`, `command`, `install`, `env` and `hosts` are described in [agents.md](agents.md). `agent.timeout_s` is 2700.
 
 `review.when` is `"always"` or `"never"`, which works for pull requests only and is noted in them.
 `review.timeout_s` is 1200. The reviewer is the same agent and model as the writer, in a fresh container, unless you set
