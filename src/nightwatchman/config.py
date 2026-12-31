@@ -65,10 +65,7 @@ class Agent:
         """The values of its keys, to look for them where they do not belong."""
         found = [os.environ.get(name, "") for name in self.env]
         if self.login:
-            try:
-                found += login.tokens().values()
-            except login.NoLogin:
-                pass                                       # then no agent can run either
+            found += login.masks()
         return [v for v in found if len(v) >= 8]
 
     def missing(self) -> str:
@@ -219,6 +216,7 @@ def parse(raw: dict, home: Path) -> Config:
         raise ConfigError("agent.preset = \"custom\" needs agent.command")
     if agent.login:
         agent.command = login.INSTALL + agent.command
+        review.command = review.command and login.INSTALL + review.command
     if review.model and (review.command or MODEL not in agent.command):
         raise ConfigError("review.model works with a preset's own command; otherwise name the model in review.command")
     review.command = review.command or _with_model(agent.command, review.model or named or REVIEW_MODELS.get(agent.preset, ""))

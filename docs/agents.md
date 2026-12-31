@@ -37,7 +37,7 @@ login = true
 For the demo: `nightwatchman demo --agent codex --login`. Before each run Nightwatchman reads the sign-in from `~/.codex/auth.json` (or
 `CODEX_HOME`) and passes on only the short-lived part. The part that renews the sign-in stays outside, so a run cannot sign you out.
 Inside, the agent can still read that short-lived token, which is valid for some days and acts as you. Codex renews it when you use Codex
-on this computer; if it runs out, you are told and the incident waits. It has to be stored in that file, not in the system's keyring.
+on this computer. If it runs out, you are told to run `codex login` again, and the incident waits. It has to be stored in that file, not in the system's keyring.
 OpenAI recommends API keys for automation, so take this for your own computer and an API key for a server.
 
 **About free models.** The provider may keep what it reads and use it for training, and there is a daily limit. That is fine for

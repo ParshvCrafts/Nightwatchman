@@ -6,13 +6,13 @@ Reads your server's logs, hands a new error to a coding agent in a locked room, 
 fix has survived checks the agent cannot reach.
 
 ```text
-$ nightwatchman demo --agent opencode
+$ nightwatchman demo --agent codex --login
 
 Someone adds Matcha, which nobody has reviewed yet. The page is empty, and the log says:
     ZeroDivisionError: division by zero
 
-Nightwatchman reads the log. The agent (opencode) is working on it...
-  ok  scope    3 files, 22 lines, all in allowed folders
+Nightwatchman reads the log. The agent (codex) is working on it...
+  ok  scope    3 files, 19 lines, all in allowed folders
   ok  tests    none deleted, skipped or switched off
   ok  secrets  none in the diff
   ok  red      the new test fails on today's code

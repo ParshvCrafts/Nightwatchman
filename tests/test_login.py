@@ -57,10 +57,25 @@ def test_each_token_is_masked_even_before_a_run(home, tmp_path):
     (lambda sign_in, folder: (folder / "auth.json").write_text("{"), "codex login"),
     (lambda sign_in, folder: (folder / "auth.json").write_text('{"tokens": null, "OPENAI_API_KEY": "k"}'), "codex login"),
     (lambda sign_in, folder: sign_in(access_token="not-a-token"), "codex login"),
+    (lambda sign_in, folder: sign_in(account_id=None), "codex login"),
     (lambda sign_in, folder: sign_in(hours=0.5), "has run out")])
 def test_a_sign_in_that_cannot_work_is_said_before_anything_runs(home, tmp_path, break_it, says):
     break_it(home, tmp_path)
     assert says in agent(tmp_path).agent.missing()
+
+
+def test_a_token_that_was_sent_stays_masked_when_codex_renews_or_it_runs_out(home, tmp_path):
+    sent, a = home(), agent(tmp_path).agent
+    a.missing()
+    late = home(hours=0.5, id_token="id-token-2")
+    assert {sent, late, "id-token-1", "id-token-2", "account-1"} <= set(a.keys())
+    (tmp_path / "auth.json").unlink()
+    assert {sent, "account-1"} <= set(a.keys())
+
+
+def test_a_reviewer_command_of_your_own_gets_the_sign_in_too(tmp_path):
+    raw = RAW | {"agent": {"preset": "codex", "login": True}, "review": {"command": "codex exec -m other -"}}
+    assert config.parse(raw, tmp_path).review.command == login.INSTALL + "codex exec -m other -"
 
 
 @pytest.mark.parametrize("more", [{"preset": "claude"}, {"env": ["MY_KEY"]}, {"command": "mine"}])
